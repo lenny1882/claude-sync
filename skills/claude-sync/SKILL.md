@@ -1,0 +1,16 @@
+---
+name: claude-sync
+description: Check or drive the claude-sync daemon that keeps ~/.claude (CLAUDE.md, rules, skills, settings, per-project memory) in sync across machines. Use when the user asks about sync status, a sync conflict, adding a new machine, or why settings/memory differ between machines.
+---
+
+# claude-sync
+
+Syncing is done by a background watcher, not by hooks. This skill is only for inspecting and steering it.
+All commands are `claude-sync <cmd>` (script: `bin/claude-sync` in the claude-sync repo).
+
+- **Status / why is X stale?** Run `claude-sync status`: shows pending local changes, `.conflict-*` files and the last log lines. If the daemon is down: `systemctl --user status claude-sync` (Linux) or `launchctl list | grep claude-sync` (macOS).
+- **Force a cycle:** `claude-sync sync` (safe any time; takes a lock shared with the daemon).
+- **Conflicts:** markdown is merged line-wise, and where both sides edited the same lines both versions are kept (no conflict markers). JSON (e.g. `settings.json`) keeps the newer file and saves the other as `<file>.conflict-<machine>` next to it. Review the `.conflict-*` file, merge by hand, delete it. Never sync-delete these files for the user without asking.
+- **New machine:** `claude-sync join <remote> --name <n>` there; on an approved machine `claude-sync approve <n>` (confirm the printed key matches); then on the new machine `claude-sync trust --yes && claude-sync sync && claude-sync install --enable`.
+- **Other machines see an unknown recipient:** sync refuses until the user verifies the key and runs `claude-sync trust`. Do not pass `--yes` on the user's behalf.
+- Everything in the remote is age-encrypted, including file names. Do not try to read the `data` branch directly.
