@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""claude-sync: encrypted, watcher-driven sync of ~/.claude across machines.
+
+The remote holds only age-encrypted blobs on an orphan `data` branch. Git never
+merges ciphertext: each cycle the store is reset to the remote, remote changes
+are applied to the live tree (three-way merged on plaintext when both sides
+changed), and local changes are re-encrypted on top and pushed.
+
+Dependencies: git, age (+age-keygen), python3 stdlib.
+"""
+import argparse, fcntl, hashlib, hmac, json, os, re, secrets, shutil, socket
+import subprocess, sys, tempfile, time
+from pathlib import Path
+
+HOME = Path.home()
+CFG_DIR = HOME / ".config" / "claude-sync"
+STATE_DIR = HOME / ".local" / "state" / "claude-sync"
+STORE = STATE_DIR / "store"
+CFG_FILE = CFG_DIR / "config.json"
+KEY_FILE = CFG_DIR / "key.txt"
+STATE_FILE = STATE_DIR / "state.json"
+LOG_FILE = STATE_DIR / "log"
+BRANCH = "data"
+
+INCLUDE_FILES = ["CLAUDE.md", "settings.json", "keybindings.json",
+                 "plugins/installed_plugins.json", "plugins/known_marketplaces.json"]
+INCLUDE_DIRS = ["rules", "skills", "agents", "commands", "hooks"]
+
+
+class Abort(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- utilities
+def log(msg, notify=False):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    line = f"{time.strftime('%F %T')} {msg}"
+    with open(LOG_FILE, "a") as f:
+        f.write(line + "\n")
+    print(line, file=sys.stderr)
+    if notify and shutil.which("notify-send"):
+        subprocess.run(["notify-send", "claude-sync", msg], check=False)
+
+
+def load_cfg():
+    if not CFG_FILE.exists():
+        raise Abort("not configured: run `claude-sync init <remote>` or `join <remote>`")
+    return json.loads(CFG_FILE.read_text())
+
+
+def save_cfg(cfg):
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    CFG_FILE.write_text(json.dumps(cfg, indent=2))
+
+
+def load_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text())
+    return {"base": None, "files": {}, "names": {}}
+
+
+def save_state(st):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(st))
+    os.replace(tmp, STATE_FILE)
+
+
+def git(*args, cwd=None, check=True):
+    r = subprocess.run(["git", "-c", "user.name=claude-sync",
+                        "-c", "user.email=claude-sync@localhost", *args],
+                       cwd=cwd or STORE, capture_output=True)
+    if check and r.returncode:
+        raise Abort(f"git {' '.join(args)}: {r.stderr.decode().strip()}")
+    return r
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def atomic_write(path, data, mode=None, mtime=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".cs-")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    if mode:
+        os.chmod(tmp, mode)
+    if mtime:
+        os.utime(tmp, (mtime, mtime))
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------------- crypto
+def pubkeys():
+    d = STORE / "recipients"
+    return sorted((p.read_text().strip() for p in d.glob("*.pub")), key=str) if d.is_dir() else []
+
+
+def recipients_file():
+    p = STATE_DIR / "recipients.txt"
+    p.write_text("\n".join(pubkeys()) + "\n")
+    return str(p)
+
+
+def enc(data):
+    r = subprocess.run(["age", "-R", recipients_file()], input=data, capture_output=True)
+    if r.returncode:
+        raise Abort("age encrypt: " + r.stderr.decode())
+    return r.stdout
+
+
+def dec(data):
+    r = subprocess.run(["age", "-d", "-i", str(KEY_FILE)], input=data, capture_output=True)
+    if r.returncode:
+        raise Abort("cannot decrypt (is this machine approved? see `claude-sync join`): "
+                    + r.stderr.decode().strip())
+    return r.stdout
+
+
+_salt = None
+
+
+def blob_name(logical):
+    global _salt
+    if _salt is None:
+        _salt = dec((STORE / "salt.age").read_bytes())
+    return hmac.new(_salt, logical.encode(), hashlib.sha256).hexdigest()[:40]
+
+
+def blob_path(name):
+    return STORE / "blobs" / f"{name}.age"
+
+
+# ------------------------------------------------------------ local tree map
+_pid_cache = {}
+
+
+def normalize_remote(url):
+    url = re.sub(r"^[a-z+]+://", "", url.strip())
+    url = re.sub(r"^[^@/]+@", "", url)
+    url = url.replace(":", "/", 1) if ":" in url.split("/")[0] else url
+    url = re.sub(r"(\.git)?/*$", "", url)
+    return re.sub(r"[^A-Za-z0-9._-]", "_", url)
+
+
+def project_id(pdir):
+    """Stable id for a ~/.claude/projects/<encoded-path> dir, independent of
+    where the project is checked out: git remote of the session cwd, else
+    the cwd basename."""
+    if pdir in _pid_cache:
+        return _pid_cache[pdir]
+    cwd = None
+    for f in sorted(pdir.glob("*.jsonl"))[:5]:
+        try:
+            with open(f, errors="ignore") as fh:
+                for i, line in enumerate(fh):
+                    if i > 200:
+                        break
+                    m = re.search(r'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"', line)
+                    if m:
+                        cwd = json.loads('"' + m.group(1) + '"')
+                        break
+        except OSError:
+            pass
+        if cwd:
+            break
+    if cwd:
+        pid = "dir-" + re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(cwd.rstrip("/")))
+        if os.path.isdir(cwd):
+            r = subprocess.run(["git", "-C", cwd, "remote", "get-url", "origin"],
+                               capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip():
+                pid = "git-" + normalize_remote(r.stdout)
+    else:
+        pid = "enc-" + pdir.name
+    _pid_cache[pdir] = pid
+    return pid
+
+
+def project_map(cdir):
+    out = {}
+    root = cdir / "projects"
+    if root.is_dir():
+        for p in sorted(root.iterdir()):
+            if p.is_dir():
+                out.setdefault(project_id(p), p)
+    return out
+
+
+def excluded(name):
+    return ".conflict-" in name or name == ".DS_Store" or name.startswith(".cs-")
+
+
+def local_files(cfg):
+    cdir = Path(cfg["claude_dir"])
+    out = {}
+    for f in INCLUDE_FILES:
+        p = cdir / f
+        if p.is_file() and not p.is_symlink():
+            out[f] = p
+    for d in INCLUDE_DIRS:
+        for dp, dns, fns in os.walk(cdir / d):
+            dns[:] = [x for x in dns if x != ".git"]
+            for fn in fns:
+                p = Path(dp) / fn
+                if not p.is_symlink() and not excluded(fn):
+                    out[str(p.relative_to(cdir))] = p
+    for pid, pdir in project_map(cdir).items():
+        for dp, dns, fns in os.walk(pdir / "memory"):
+            for fn in fns:
+                p = Path(dp) / fn
+                if not p.is_symlink() and not excluded(fn):
+                    out[f"projects/{pid}/memory/{p.relative_to(pdir / 'memory')}"] = p
+    return out
+
+
+def target_path(cfg, logical, pmap):
+    cdir = Path(cfg["claude_dir"])
+    if logical.startswith("projects/"):
+        _, pid, _, rest = logical.split("/", 3)
+        pdir = pmap.get(pid)
+        return pdir / "memory" / rest if pdir else None
+    return cdir / logical
+
+
+def fingerprint(cfg):
+    return sorted((k, p.stat().st_mtime_ns, p.stat().st_size)
+                  for k, p in local_files(cfg).items())
+
+
+# ------------------------------------------------------------------- merging
+def merge(cfg, logical, base, ours, theirs, our_mtime, their_mtime, path):
+    """Return merged bytes. Text: git merge-file, falling back to a union merge.
+    JSON / unmergeable: newer side wins, the loser is kept as .conflict-<machine>."""
+    def run(*flags):
+        with tempfile.TemporaryDirectory() as td:
+            fs = []
+            for n, b in (("ours", ours), ("base", base or b""), ("theirs", theirs)):
+                (Path(td) / n).write_bytes(b)
+                fs.append(str(Path(td) / n))
+            r = subprocess.run(["git", "merge-file", "-p", *flags, *fs], capture_output=True)
+            return r.returncode, r.stdout
+
+    is_json = logical.endswith(".json")
+    try:
+        ours.decode(), theirs.decode()
+        text = True
+    except UnicodeDecodeError:
+        text = False
+    if text:
+        rc, out = run()
+        if rc == 0 and (not is_json or _valid_json(out)):
+            return out
+        if not is_json:
+            _, out = run("--union")
+            log(f"conflict in {logical}: kept both sides (union merge)", notify=True)
+            return out
+    newer_theirs = their_mtime > our_mtime
+    loser = ours if newer_theirs else theirs
+    atomic_write(path.with_name(path.name + f".conflict-{cfg['machine']}"), loser)
+    log(f"conflict in {logical}: kept the newer side, other saved as .conflict-{cfg['machine']}",
+        notify=True)
+    return theirs if newer_theirs else ours
+
+
+def _valid_json(b):
+    try:
+        json.loads(b)
+        return True
+    except ValueError:
+        return False
+
+
+# ---------------------------------------------------------------------- sync
+class Lock:
+    def __enter__(self):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.f = open(STATE_DIR / "lock", "w")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+def check_trust(cfg):
+    unknown = [k for k in pubkeys() if k not in cfg["trusted"]]
+    if unknown:
+        raise Abort("store lists recipients this machine has not trusted; "
+                    "verify and run `claude-sync trust`: " + ", ".join(unknown))
+
+
+def read_blob(commit, name):
+    r = git("show", f"{commit}:blobs/{name}.age", check=False)
+    return dec(r.stdout) if r.returncode == 0 else None
+
+
+def split_blob(plain):
+    hdr, _, data = plain.partition(b"\n")
+    return json.loads(hdr), data
+
+
+def sync(cfg=None):
+    global _salt
+    cfg = cfg or load_cfg()
+    with Lock():
+        _pid_cache.clear()
+        if not Path(cfg["claude_dir"]).is_dir():
+            raise Abort(f"{cfg['claude_dir']} missing; refusing to sync")
+        for attempt in range(5):
+            git("fetch", "origin", BRANCH)
+            head = git("rev-parse", f"origin/{BRANCH}").stdout.decode().strip()
+            git("reset", "--hard", head)
+            git("clean", "-fdq")
+            _salt = None
+            check_trust(cfg)
+            try:
+                blob_name("probe")
+            except Abort:
+                if (STORE / "pending").exists():
+                    raise Abort("this machine is not approved yet; run "
+                                "`claude-sync approve <name>` on an existing machine")
+                raise
+            st = load_state()
+            apply_remote(cfg, st, head)
+            st["base"] = head
+            save_state(st)
+            if push_local(cfg, st):
+                return True
+        raise Abort("push kept losing races; try again")
+
+
+def apply_remote(cfg, st, head):
+    base = st["base"]
+    pmap = project_map(Path(cfg["claude_dir"]))
+    if base:
+        out = git("diff", "--name-status", base, head, "--", "blobs").stdout.decode()
+        changes = [l.split("\t") for l in out.splitlines() if l]
+    else:
+        changes = [["A", f"blobs/{p.name}"] for p in (STORE / "blobs").glob("*.age")]
+    # remote blobs skipped earlier (their project was not on this machine yet)
+    seen = {Path(r).stem for _, r in changes}
+    skipped = st.setdefault("skipped", [])
+    changes += [["A", f"blobs/{n}.age"] for n in skipped
+                if n not in seen and blob_path(n).exists()]
+    st["skipped"] = []
+    for status, rel in changes:
+        name = Path(rel).stem
+        if status.startswith("D"):
+            logical = st["names"].pop(name, None)
+            if not logical or logical not in st["files"]:
+                continue
+            path = target_path(cfg, logical, pmap)
+            rec = st["files"].pop(logical)
+            if path and path.exists():
+                if sha(path.read_bytes()) == rec:
+                    path.unlink()
+                # else: locally modified -> stays, re-pushed as new
+            continue
+        hdr, theirs = split_blob(dec(blob_path(name).read_bytes()))
+        logical = hdr["path"]
+        path = target_path(cfg, logical, pmap)
+        if path is None:  # project not on this machine (yet): retry on later syncs
+            st["skipped"].append(name)
+            continue
+        st["names"][name] = logical
+        cur = sha(path.read_bytes()) if path.exists() else None
+        rec = st["files"].get(logical)
+        th = sha(theirs)
+        if cur == th:
+            st["files"][logical] = th
+            continue
+        if cur == rec:  # local untouched since last sync -> take theirs
+            atomic_write(path, theirs, hdr.get("mode"), hdr.get("mtime"))
+        elif path.exists():  # both sides changed
+            b = read_blob(base, name) if base else None
+            bdata = split_blob(b)[1] if b else None
+            merged = merge(cfg, logical, bdata, path.read_bytes(), theirs,
+                           path.stat().st_mtime, hdr.get("mtime", 0), path)
+            atomic_write(path, merged, hdr.get("mode"))
+        else:  # deleted locally, changed remotely -> remote wins
+            atomic_write(path, theirs, hdr.get("mode"), hdr.get("mtime"))
+        st["files"][logical] = th
+
+
+def push_local(cfg, st):
+    """Encrypt local changes on top of the store and push. True if done."""
+    local = local_files(cfg)
+    pmap = project_map(Path(cfg["claude_dir"]))
+    changed = False
+    for logical, p in local.items():
+        data = p.read_bytes()
+        h = sha(data)
+        if st["files"].get(logical) == h:
+            continue
+        name = blob_name(logical)
+        stt = p.stat()
+        hdr = json.dumps({"path": logical, "mtime": stt.st_mtime,
+                          "mode": stt.st_mode & 0o777}).encode()
+        bp = blob_path(name)
+        bp.parent.mkdir(exist_ok=True)
+        bp.write_bytes(enc(hdr + b"\n" + data))
+        st["files"][logical] = h
+        st["names"][name] = logical
+        changed = True
+    for logical in list(st["files"]):
+        if logical in local:
+            continue
+        tp = target_path(cfg, logical, pmap)
+        if tp is None:
+            continue  # project dir gone/unmapped: never treat as a deletion
+        bp = blob_path(blob_name(logical))
+        if bp.exists():
+            bp.unlink()
+        st["files"].pop(logical)
+        st["names"].pop(bp.stem, None)
+        changed = True
+    if not changed:
+        return True
+    git("add", "-A")
+    git("commit", "-qm", f"sync from {cfg['machine']}")
+    if git("push", "origin", BRANCH, check=False).returncode:
+        return False  # lost a race: state not saved, caller refetches
+    st["base"] = git("rev-parse", "HEAD").stdout.decode().strip()
+    save_state(st)
+    return True
+
+
+# ------------------------------------------------------------------ commands
+def keygen():
+    CFG_DIR.mkdir(parents=True, exist_ok=True)
+    if not KEY_FILE.exists():
+        subprocess.run(["age-keygen", "-o", str(KEY_FILE)], check=True, capture_output=True)
+        os.chmod(KEY_FILE, 0o600)
+    return subprocess.run(["age-keygen", "-y", str(KEY_FILE)], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def new_cfg(a, pub):
+    return {"remote": a.remote, "machine": a.name or socket.gethostname(),
+            "claude_dir": str(HOME / ".claude"), "trusted": [pub],
+            "interval": 60, "debounce": 5}
+
+
+def cmd_init(a):
+    pub = keygen()
+    cfg = new_cfg(a, pub)
+    if subprocess.run(["git", "ls-remote", "--exit-code", "--heads", a.remote, BRANCH],
+                      capture_output=True).returncode == 0:
+        raise Abort(f"{a.remote} already has a `{BRANCH}` branch; use `join`")
+    shutil.rmtree(STORE, ignore_errors=True)
+    STORE.mkdir(parents=True)
+    git("init", "-q", "-b", BRANCH)
+    git("remote", "add", "origin", a.remote)
+    (STORE / "recipients").mkdir()
+    (STORE / "recipients" / f"{cfg['machine']}.pub").write_text(pub + "\n")
+    (STORE / "salt.age").write_bytes(enc(secrets.token_hex(32).encode()))
+    git("add", "-A")
+    git("commit", "-qm", "init")
+    git("push", "-u", "origin", BRANCH)
+    save_cfg(cfg)
+    save_state({"base": None, "files": {}, "names": {}})
+    print(f"initialised. recipient: {pub}\nnext: claude-sync sync && claude-sync install --enable")
+
+
+def cmd_join(a):
+    pub = keygen()
+    cfg = new_cfg(a, pub)
+    shutil.rmtree(STORE, ignore_errors=True)
+    STORE.parent.mkdir(parents=True, exist_ok=True)
+    git("clone", "-q", "--branch", BRANCH, "--single-branch", a.remote, str(STORE), cwd=STATE_DIR.parent)
+    (STORE / "pending").mkdir(exist_ok=True)
+    (STORE / "pending" / f"{cfg['machine']}.pub").write_text(pub + "\n")
+    git("add", "-A")
+    git("commit", "-qm", f"join request: {cfg['machine']}")
+    git("push", "origin", BRANCH)
+    save_cfg(cfg)
+    save_state({"base": None, "files": {}, "names": {}})
+    print(f"requested access as '{cfg['machine']}' ({pub}).\n"
+          f"On an approved machine run: claude-sync approve {cfg['machine']}\n"
+          f"Then here: claude-sync trust --yes && claude-sync sync")
+
+
+def cmd_approve(a):
+    global _salt
+    cfg = load_cfg()
+    sync(cfg)
+    with Lock():
+        git("fetch", "origin", BRANCH)
+        git("reset", "--hard", f"origin/{BRANCH}")
+        pf = STORE / "pending" / f"{a.name}.pub"
+        if not pf.exists():
+            raise Abort(f"no pending request named {a.name}")
+        key = pf.read_text().strip()
+        print(f"approve '{a.name}' with key {key}")
+        if not a.yes and input("confirm key out-of-band, then type yes: ") != "yes":
+            raise Abort("cancelled")
+        (STORE / "recipients").mkdir(exist_ok=True)
+        shutil.move(str(pf), STORE / "recipients" / f"{a.name}.pub")
+        _salt = None
+        for p in [STORE / "salt.age", *(STORE / "blobs").glob("*.age")]:
+            p.write_bytes(enc(dec(p.read_bytes())))  # re-key to the new recipient set
+        git("add", "-A")
+        git("commit", "-qm", f"approve {a.name}")
+        git("push", "origin", BRANCH)
+        cfg["trusted"].append(key)
+        save_cfg(cfg)
+    sync(cfg)
+    print("approved.")
+
+
+def cmd_trust(a):
+    cfg = load_cfg()
+    git("fetch", "origin", BRANCH)
+    git("reset", "--hard", f"origin/{BRANCH}")
+    unknown = [k for k in pubkeys() if k not in cfg["trusted"]]
+    for k in unknown:
+        print("untrusted recipient:", k)
+    if not unknown:
+        print("nothing to trust")
+    elif a.yes or input("trust these keys? type yes: ") == "yes":
+        cfg["trusted"] += unknown
+        save_cfg(cfg)
+
+
+def cmd_daemon(a):
+    cfg = load_cfg()
+    last_fp, last_change, last_sync, dirty = None, 0, 0, False
+    while True:
+        now = time.time()
+        try:
+            fp = fingerprint(cfg)
+            if fp != last_fp:
+                last_fp, last_change, dirty = fp, now, True
+            if (dirty and now - last_change >= cfg["debounce"]) or now - last_sync >= cfg["interval"]:
+                last_sync, dirty = now, False
+                sync(cfg)
+                last_fp = fingerprint(cfg)
+        except Abort as e:
+            log(f"sync failed: {e}")
+            last_sync = now
+        except Exception as e:  # keep the daemon alive
+            log(f"unexpected error: {e!r}")
+            last_sync = now
+        time.sleep(3)
+
+
+def cmd_status(a):
+    cfg = load_cfg()
+    st = load_state()
+    local = local_files(cfg)
+    pend = [k for k, p in local.items() if st["files"].get(k) != sha(p.read_bytes())]
+    conflicts = [str(p) for p in Path(cfg["claude_dir"]).rglob("*.conflict-*")]
+    print(f"machine: {cfg['machine']}\nremote: {cfg['remote']}\nbase: {st['base']}")
+    print(f"tracked: {len(st['files'])}  local changes pending: {len(pend)}")
+    for c in conflicts:
+        print("conflict file:", c)
+    if LOG_FILE.exists():
+        print("--- log\n" + "".join(LOG_FILE.read_text().splitlines(True)[-5:]), end="")
+
+
+def cmd_install(a):
+    script = Path(__file__).resolve()
+    skill = script.parent.parent / "skills" / "claude-sync"
+    sdir = HOME / ".claude" / "skills"
+    sdir.mkdir(parents=True, exist_ok=True)
+    link = sdir / "claude-sync"
+    if skill.is_dir() and not link.exists():
+        link.symlink_to(skill)
+    if sys.platform == "darwin":
+        p = HOME / "Library/LaunchAgents/com.claude-sync.plist"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>com.claude-sync</string>
+<key>ProgramArguments</key><array><string>{sys.executable}</string><string>{script}</string><string>daemon</string></array>
+<key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>
+""")
+        if a.enable:
+            subprocess.run(["launchctl", "load", str(p)])
+    else:
+        p = HOME / ".config/systemd/user/claude-sync.service"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"""[Unit]
+Description=claude-sync watcher
+
+[Service]
+ExecStart={sys.executable} {script} daemon
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
+""")
+        if a.enable:
+            subprocess.run(["systemctl", "--user", "daemon-reload"])
+            subprocess.run(["systemctl", "--user", "enable", "--now", "claude-sync.service"])
+    print(f"installed {p}" + ("" if a.enable else " (pass --enable to start it)"))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="claude-sync")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for n in ("init", "join"):
+        p = sub.add_parser(n)
+        p.add_argument("remote")
+        p.add_argument("--name")
+        p.set_defaults(fn=cmd_init if n == "init" else cmd_join)
+    p = sub.add_parser("approve")
+    p.add_argument("name")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(fn=cmd_approve)
+    p = sub.add_parser("trust")
+    p.add_argument("--yes", action="store_true")
+    p.set_defaults(fn=cmd_trust)
+    p = sub.add_parser("install")
+    p.add_argument("--enable", action="store_true")
+    p.set_defaults(fn=cmd_install)
+    for n, f in (("sync", lambda a: sync()), ("daemon", cmd_daemon), ("status", cmd_status)):
+        sub.add_parser(n).set_defaults(fn=f)
+    a = ap.parse_args()
+    try:
+        a.fn(a)
+    except Abort as e:
+        print(f"claude-sync: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
