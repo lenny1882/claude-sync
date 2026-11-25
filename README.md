@@ -10,6 +10,17 @@ settings, plugin manifests, per-project auto-memory) across machines. Dependenci
 - Per-project memory is keyed by git remote of the project (else the directory name), not by the machine-specific path, so it follows the project between checkouts. Memory for a project not yet present on a machine is held back and applied once a session has run there.
 - Never synced: credentials, transcripts (`projects/*/*.jsonl`), caches, `settings.local.json`, symlinks, `*.conflict-*`.
 
+## Missing and locked files
+A file that can't be seen is not treated as deleted when:
+- **Its project dir is absent:** memory for that project is held back.
+- **It is under an fscrypt directory whose key isn't loaded:** this covers an encrypted `projects/<dir>`, `memory/` or `rules/`, or `projects/` itself. Those subtrees are skipped. Remote changes and deletions aimed at them wait until the directory is unlocked. `status` lists them.
+
+If `~/.claude` itself is locked, the cycle is skipped. Detection is Linux-only: a read-only `FS_IOC_GET_ENCRYPTION_POLICY_EX` check, then an `O_TMPFILE` probe on encrypted dirs only, which fails with ENOKEY when the dir is locked.
+
+As a backstop, a cycle that would delete ≥3 synced files *and* more than half of them is refused, with a desktop notification. If that is really what you want, run `claude-sync sync --allow-mass-delete`.
+
+**fscrypt is not revocation for synced data.** Memory is also written as plaintext into every approved machine's `~/.claude`, and it stays in the store's history, which any holder of `~/.config/claude-sync/key.txt` can decrypt. Locking one machine's memory dir does not revoke that machine's access to it.
+
 ## Conflicts
 Markdown: line-wise merge; same-line edits keep both versions (no markers). JSON/binary: newer wins, loser saved as `<file>.conflict-<machine>` (never synced) and a desktop notification is sent where `notify-send` exists.
 
@@ -27,6 +38,6 @@ Each machine has its own age key (`~/.config/claude-sync/key.txt`); the store is
 Machines refuse to encrypt to recipients they have not locally trusted, so write access to the remote alone cannot add a reader. Revoking a machine means removing its `recipients/*.pub`, re-keying, and rotating anything it could already read (old commits stay decryptable by it).
 
 ## Commands
-`init`, `join`, `approve`, `trust`, `sync`, `daemon`, `status`, `install`. Run `python3 tests/test_sync.py` for the test suite (two simulated machines).
+`init`, `join`, `approve`, `trust`, `sync`, `daemon`, `status`, `install`. Run `python3 tests/test_sync.py` for the test suite (two simulated machines). When run as root on Linux, it also re-runs everything on a loop-mounted ext4 with real fscrypt and adds lock/unlock tests. Otherwise those are skipped.
 
 An optional `SessionStart` hook running `claude-sync sync` is only useful on ephemeral machines without a service manager; it is deliberately not installed.
