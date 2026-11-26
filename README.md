@@ -19,7 +19,7 @@ If `~/.claude` itself is locked, the cycle is skipped. Detection is Linux-only: 
 
 As a backstop, a cycle that would delete ≥3 synced files *and* more than half of them is refused, with a desktop notification. If that is really what you want, run `claude-sync sync --allow-mass-delete`.
 
-**fscrypt is not revocation for synced data.** Memory is also written as plaintext into every approved machine's `~/.claude`, and it stays in the store's history, which any holder of `~/.config/claude-sync/key.txt` can decrypt. Locking one machine's memory dir does not revoke that machine's access to it.
+**fscrypt is not revocation for synced data.** Memory is also written as plaintext into every approved machine's `~/.claude`, and it stays in the store's history, which any holder of `~/.config/claude-sync/key.txt` can decrypt. Locking one machine's memory dir does not revoke that machine's access to it. Options, including a KMS wrapper, are in [docs/revocation.md](docs/revocation.md).
 
 ## Conflicts
 Markdown: line-wise merge; same-line edits keep both versions (no markers). JSON/binary: newer wins, loser saved as `<file>.conflict-<machine>` (never synced) and a desktop notification is sent where `notify-send` exists.
