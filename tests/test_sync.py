@@ -1,9 +1,30 @@
 #!/usr/bin/env python3
 """Two simulated machines (separate HOME dirs) syncing through a local bare repo."""
-import json, os, subprocess, sys, tempfile, unittest
+import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fscrypt_util
+
 BIN = Path(__file__).resolve().parent.parent / "bin" / "claude-sync"
+
+
+def make_project(m, where, remote):
+    """A checkout at ~/<where> with `remote`, plus its ~/.claude/projects dir."""
+    d = m.home / where
+    d.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(d)], check=True)
+    subprocess.run(["git", "-C", str(d), "remote", "add", "origin", remote], check=True)
+    pdir = m.path("projects/" + str(d).replace("/", "-"))
+    pdir.mkdir(parents=True)
+    (pdir / "s.jsonl").write_text(json.dumps({"cwd": str(d)}) + "\n")
+    return pdir
+
+
+def remote_blobs(remote):
+    out = subprocess.run(["git", "--git-dir", remote, "ls-tree", "-r", "--name-only", "data"],
+                         capture_output=True, text=True).stdout
+    return out.count("blobs/")
 
 
 class Machine:
@@ -33,8 +54,10 @@ class Machine:
 
 
 class SyncTest(unittest.TestCase):
+    parent = None  # where machine homes live (FscryptTest: an fscrypt-capable mount)
+
     def setUp(self):
-        self.td = tempfile.TemporaryDirectory()
+        self.td = tempfile.TemporaryDirectory(dir=self.parent)
         root = self.td.name
         self.remote = f"{root}/remote.git"
         subprocess.run(["git", "init", "-q", "--bare", self.remote], check=True)
@@ -188,6 +211,159 @@ class SyncTest(unittest.TestCase):
         r = subprocess.run(["git", "--git-dir", self.remote, "ls-tree", "-r", "--name-only", "data"],
                            capture_output=True, text=True).stdout
         self.assertGreaterEqual(r.count("blobs/"), 1)
+
+    def test_mass_deletion_is_refused_unless_allowed(self):
+        for i in range(4):
+            self.a.write(f"rules/r{i}.md", f"{i}\n")
+        self.a.write("CLAUDE.md", "keep\n")
+        self.sync_both()
+        n = remote_blobs(self.remote)
+        shutil.rmtree(self.a.path("rules"))  # 4 of 5 synced files vanish
+        r = self.a.cs("sync", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--allow-mass-delete", r.stderr)
+        self.assertEqual(remote_blobs(self.remote), n)
+        self.b.cs("sync")
+        self.assertEqual(self.b.read("rules/r0.md"), "0\n")
+        self.a.cs("sync", "--allow-mass-delete")
+        self.b.cs("sync")
+        self.assertFalse(self.b.path("rules/r0.md").exists())
+        self.assertEqual(self.b.read("CLAUDE.md"), "keep\n")
+
+
+def _fscrypt_mount():
+    """Mount a small ext4 image with the encrypt feature (needs root + loop devices)."""
+    if sys.platform != "linux" or os.geteuid() != 0 or not shutil.which("mkfs.ext4"):
+        return None, None
+    td = tempfile.mkdtemp()
+    img, mnt = f"{td}/fs.img", f"{td}/mnt"
+    os.mkdir(mnt)
+    try:
+        subprocess.run(["truncate", "-s", "64M", img], check=True)
+        subprocess.run(["mkfs.ext4", "-q", "-O", "encrypt", img], check=True, capture_output=True)
+        subprocess.run(["mount", "-o", "loop", img, mnt], check=True, capture_output=True)
+        probe = os.urandom(64)
+        fscrypt_util.remove_key(mnt, fscrypt_util.add_key(mnt, probe))
+    except (subprocess.CalledProcessError, OSError):
+        subprocess.run(["umount", mnt], capture_output=True)
+        shutil.rmtree(td, ignore_errors=True)
+        return None, None
+    return td, mnt
+
+
+class FscryptTest(SyncTest):
+    """Real fscrypt: directories locked by removing their key from the filesystem.
+    Re-runs every SyncTest case on the mount as well."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ftd, cls.parent = _fscrypt_mount()
+        if not cls.parent:
+            raise unittest.SkipTest("needs root, loop devices and ext4 with fscrypt")
+
+    @classmethod
+    def tearDownClass(cls):
+        subprocess.run(["umount", cls.parent], capture_output=True)
+        shutil.rmtree(cls.ftd, ignore_errors=True)
+
+    def setUp(self):
+        super().setUp()
+        self.raw = os.urandom(64)
+        self.key = fscrypt_util.add_key(self.parent, self.raw)
+
+    def encrypt(self, d):
+        d.mkdir(parents=True)
+        fscrypt_util.set_policy(str(d), self.key)
+
+    def lock(self):
+        fscrypt_util.remove_key(self.parent, self.key)
+
+    def unlock(self):
+        fscrypt_util.add_key(self.parent, self.raw)
+
+    def memory_pair(self, encrypt):
+        """Project 'proj' on both machines with a synced MEMORY.md; on a, `encrypt`
+        is 'memory' (only the memory dir) or 'project' (transcripts + memory)."""
+        remote = "git@github.com:me/proj.git"
+        if encrypt == "project":
+            d = self.a.home / "src/proj"
+            d.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+            subprocess.run(["git", "-C", str(d), "remote", "add", "origin", remote], check=True)
+            pa = self.a.path("projects/" + str(d).replace("/", "-"))
+            self.encrypt(pa)
+            (pa / "s.jsonl").write_text(json.dumps({"cwd": str(d)}) + "\n")
+            (pa / "memory").mkdir()
+        else:
+            pa = make_project(self.a, "src/proj", remote)
+            self.encrypt(pa / "memory")
+        pb = make_project(self.b, "elsewhere/proj", remote)
+        (pa / "memory" / "MEMORY.md").write_text("remember\n")
+        (pa / "memory" / "other.md").write_text("other\n")
+        self.sync_both()
+        self.assertEqual((pb / "memory" / "MEMORY.md").read_text(), "remember\n")
+        return pa, pb
+
+    def check_locked_memory_survives(self, encrypt):
+        pa, pb = self.memory_pair(encrypt)
+        n = remote_blobs(self.remote)
+        self.lock()
+        self.assertFalse((pa / "memory" / "MEMORY.md").exists())  # really locked
+        self.a.cs("sync")
+        self.assertEqual(remote_blobs(self.remote), n)  # nothing deleted remotely
+        # remote edit + remote delete arrive while a is locked: deferred, no errors
+        (pb / "memory" / "MEMORY.md").write_text("edited on b\n")
+        (pb / "memory" / "other.md").unlink()
+        self.b.cs("sync")
+        self.a.cs("sync")
+        self.assertIn("locked (fscrypt)", self.a.cs("status").stdout)
+        self.unlock()
+        self.a.cs("sync")
+        self.assertEqual((pa / "memory" / "MEMORY.md").read_text(), "edited on b\n")
+        self.assertFalse((pa / "memory" / "other.md").exists())
+        self.b.cs("sync")
+        self.assertEqual((pb / "memory" / "MEMORY.md").read_text(), "edited on b\n")
+        self.assertFalse((pb / "memory" / "other.md").exists())
+
+    def test_locked_memory_dir_is_not_a_deletion(self):
+        self.check_locked_memory_survives("memory")
+
+    def test_locked_project_dir_is_not_a_deletion(self):
+        self.check_locked_memory_survives("project")
+
+    def test_locked_include_dir_is_not_a_deletion(self):
+        self.encrypt(self.a.path("rules"))
+        self.a.write("rules/r.md", "rule\n")
+        self.sync_both()
+        self.lock()
+        self.a.cs("sync")
+        self.b.cs("sync")
+        self.assertEqual(self.b.read("rules/r.md"), "rule\n")
+        self.b.write("rules/new.md", "new\n")
+        self.b.cs("sync"); self.a.cs("sync")
+        self.unlock()
+        self.a.cs("sync")
+        self.assertEqual(self.a.read("rules/new.md"), "new\n")
+
+    def test_locked_claude_dir_aborts_sync(self):
+        self.td2 = tempfile.TemporaryDirectory(dir=self.parent)
+        c = Machine(self.td2.name, "c")
+        shutil.rmtree(c.home / ".claude")
+        self.encrypt(c.home / ".claude")
+        c.write("CLAUDE.md", "c\n")
+        c.cs("join", self.remote, "--name", "c")
+        self.a.cs("approve", "c", "--yes")
+        self.b.cs("trust", "--yes")
+        c.cs("trust", "--yes")
+        c.cs("sync"); self.a.cs("sync")
+        self.assertEqual(self.a.read("CLAUDE.md"), "c\n")
+        self.lock()
+        r = c.cs("sync", ok=False)
+        self.assertIn("locked", r.stderr)
+        self.a.cs("sync")
+        self.assertEqual(self.a.read("CLAUDE.md"), "c\n")
+        self.unlock()
+        self.td2.cleanup()
 
 
 if __name__ == "__main__":

@@ -8,7 +8,8 @@ changed), and local changes are re-encrypted on top and pushed.
 
 Dependencies: git, age (+age-keygen), python3 stdlib.
 """
-import argparse, fcntl, hashlib, hmac, json, os, re, secrets, shutil, socket
+import argparse, errno, fcntl, hashlib, hmac, json, os, re, secrets, shutil, socket
+import struct
 import subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -25,10 +26,15 @@ BRANCH = "data"
 INCLUDE_FILES = ["CLAUDE.md", "settings.json", "keybindings.json",
                  "plugins/installed_plugins.json", "plugins/known_marketplaces.json"]
 INCLUDE_DIRS = ["rules", "skills", "agents", "commands", "hooks"]
+# Refuse to push a cycle that deletes at least this many synced files when that is
+# more than half of them (override: `sync --allow-mass-delete`).
+MASS_DELETE_MIN = 3
 
 
 class Abort(Exception):
-    pass
+    def __init__(self, msg, notify=False):
+        super().__init__(msg)
+        self.notify = notify
 
 
 # ---------------------------------------------------------------- utilities
@@ -132,6 +138,59 @@ def blob_path(name):
     return STORE / "blobs" / f"{name}.age"
 
 
+# ------------------------------------------------------------------ fscrypt
+# A locked fscrypt directory hides real names (lookups fail with ENOENT, listings
+# show encoded names whose contents fail with ENOKEY). Left unchecked, that reads
+# as "everything was deleted" and would propagate to every machine.
+_ENOKEY = getattr(errno, "ENOKEY", 126)
+_GET_POLICY_EX = (3 << 30) | (9 << 16) | (ord("f") << 8) | 22  # FS_IOC_GET_ENCRYPTION_POLICY_EX
+_NOT_ENCRYPTED = {errno.ENODATA, errno.ENOTTY, errno.EOPNOTSUPP, errno.EINVAL}
+
+
+def dir_locked(d):
+    """True if d is an fscrypt-encrypted directory whose key is not loaded."""
+    if sys.platform != "linux":
+        return False
+    try:
+        fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return False
+    try:  # read-only gate so unencrypted dirs never get the write probe below
+        fcntl.ioctl(fd, _GET_POLICY_EX, bytearray(struct.pack("=Q", 24) + bytes(24)))
+    except OSError as e:
+        if e.errno in _NOT_ENCRYPTED:
+            return False
+    finally:
+        os.close(fd)
+    try:  # creating an (unlinked) inode needs the key; works for empty dirs too
+        os.close(os.open(d, os.O_TMPFILE | os.O_WRONLY, 0o600))
+    except OSError as e:
+        return e.errno == _ENOKEY
+    return False
+
+
+def path_locked(path):
+    """True if path lies inside a locked fscrypt directory (checked at its
+    nearest ancestor that can be looked up)."""
+    d = Path(path).parent
+    while not d.is_dir():
+        if d == d.parent:
+            return False
+        d = d.parent
+    return dir_locked(d)
+
+
+def _walk(root, locked):
+    """os.walk that skips .git and locked subtrees (recorded in `locked`)."""
+    for dp, dns, fns in os.walk(root):
+        if dir_locked(dp):
+            locked.append(dp)
+            dns[:] = []
+            continue
+        dns[:] = [x for x in dns if x != ".git"]
+        yield dp, fns
+
+
 # ------------------------------------------------------------ local tree map
 _pid_cache = {}
 
@@ -178,12 +237,21 @@ def project_id(pdir):
     return pid
 
 
-def project_map(cdir):
+def project_map(cdir, locked=None):
+    """Locked project dirs are left out: their id cannot be derived, and like a
+    project missing from this machine their memory is neither applied nor deleted."""
+    locked = [] if locked is None else locked
     out = {}
     root = cdir / "projects"
     if root.is_dir():
+        if dir_locked(root):
+            locked.append(str(root))
+            return out
         for p in sorted(root.iterdir()):
             if p.is_dir():
+                if dir_locked(p):
+                    locked.append(str(p))
+                    continue
                 out.setdefault(project_id(p), p)
     return out
 
@@ -192,7 +260,10 @@ def excluded(name):
     return ".conflict-" in name or name == ".DS_Store" or name.startswith(".cs-")
 
 
-def local_files(cfg):
+def local_files(cfg, locked=None):
+    """Synced files that can be read now. Locked fscrypt dirs are appended to
+    `locked` and contribute nothing (they are not deletions)."""
+    locked = [] if locked is None else locked
     cdir = Path(cfg["claude_dir"])
     out = {}
     for f in INCLUDE_FILES:
@@ -200,14 +271,13 @@ def local_files(cfg):
         if p.is_file() and not p.is_symlink():
             out[f] = p
     for d in INCLUDE_DIRS:
-        for dp, dns, fns in os.walk(cdir / d):
-            dns[:] = [x for x in dns if x != ".git"]
+        for dp, fns in _walk(cdir / d, locked):
             for fn in fns:
                 p = Path(dp) / fn
                 if not p.is_symlink() and not excluded(fn):
                     out[str(p.relative_to(cdir))] = p
-    for pid, pdir in project_map(cdir).items():
-        for dp, dns, fns in os.walk(pdir / "memory"):
+    for pid, pdir in project_map(cdir, locked).items():
+        for dp, fns in _walk(pdir / "memory", locked):
             for fn in fns:
                 p = Path(dp) / fn
                 if not p.is_symlink() and not excluded(fn):
@@ -300,13 +370,15 @@ def split_blob(plain):
     return json.loads(hdr), data
 
 
-def sync(cfg=None):
+def sync(cfg=None, allow_mass_delete=False):
     global _salt
     cfg = cfg or load_cfg()
     with Lock():
         _pid_cache.clear()
         if not Path(cfg["claude_dir"]).is_dir():
             raise Abort(f"{cfg['claude_dir']} missing; refusing to sync")
+        if dir_locked(cfg["claude_dir"]):
+            raise Abort(f"{cfg['claude_dir']} is locked (fscrypt key not loaded); skipping")
         for attempt in range(5):
             git("fetch", "origin", BRANCH)
             head = git("rev-parse", f"origin/{BRANCH}").stdout.decode().strip()
@@ -325,7 +397,7 @@ def sync(cfg=None):
             apply_remote(cfg, st, head)
             st["base"] = head
             save_state(st)
-            if push_local(cfg, st):
+            if push_local(cfg, st, allow_mass_delete):
                 return True
         raise Abort("push kept losing races; try again")
 
@@ -344,6 +416,18 @@ def apply_remote(cfg, st, head):
     changes += [["A", f"blobs/{n}.age"] for n in skipped
                 if n not in seen and blob_path(n).exists()]
     st["skipped"] = []
+    # remote deletions whose target was unreachable (locked / project absent)
+    pending = st.setdefault("pending_del", {})
+    for name, (logical, rec) in list(pending.items()):
+        if blob_path(name).exists():  # re-added remotely since: handled as a change
+            del pending[name]
+            continue
+        path = target_path(cfg, logical, pmap)
+        if path is None or path_locked(path):
+            continue
+        del pending[name]
+        if path.exists() and sha(path.read_bytes()) == rec:
+            path.unlink()
     for status, rel in changes:
         name = Path(rel).stem
         if status.startswith("D"):
@@ -352,15 +436,19 @@ def apply_remote(cfg, st, head):
                 continue
             path = target_path(cfg, logical, pmap)
             rec = st["files"].pop(logical)
-            if path and path.exists():
+            if path is None or path_locked(path):  # apply once reachable
+                pending[name] = [logical, rec]
+            elif path.exists():
                 if sha(path.read_bytes()) == rec:
                     path.unlink()
                 # else: locally modified -> stays, re-pushed as new
             continue
+        pending.pop(name, None)
         hdr, theirs = split_blob(dec(blob_path(name).read_bytes()))
         logical = hdr["path"]
         path = target_path(cfg, logical, pmap)
-        if path is None:  # project not on this machine (yet): retry on later syncs
+        if path is None or path_locked(path):
+            # project not on this machine (yet) or fscrypt-locked: retry later
             st["skipped"].append(name)
             continue
         st["names"][name] = logical
@@ -383,10 +471,23 @@ def apply_remote(cfg, st, head):
         st["files"][logical] = th
 
 
-def push_local(cfg, st):
+def push_local(cfg, st, allow_mass_delete=False):
     """Encrypt local changes on top of the store and push. True if done."""
     local = local_files(cfg)
     pmap = project_map(Path(cfg["claude_dir"]))
+    gone = []
+    for logical in st["files"]:
+        if logical in local:
+            continue
+        tp = target_path(cfg, logical, pmap)
+        if tp is None or path_locked(tp):
+            continue  # project dir gone/unmapped or fscrypt-locked: not a deletion
+        gone.append(logical)
+    total = len(st["files"])
+    if not allow_mass_delete and len(gone) >= MASS_DELETE_MIN and 2 * len(gone) > total:
+        raise Abort(f"refusing to propagate deletion of {len(gone)} of {total} synced files "
+                    f"(e.g. {gone[0]}); if intended, run `claude-sync sync --allow-mass-delete`",
+                    notify=True)
     changed = False
     for logical, p in local.items():
         data = p.read_bytes()
@@ -403,12 +504,7 @@ def push_local(cfg, st):
         st["files"][logical] = h
         st["names"][name] = logical
         changed = True
-    for logical in list(st["files"]):
-        if logical in local:
-            continue
-        tp = target_path(cfg, logical, pmap)
-        if tp is None:
-            continue  # project dir gone/unmapped: never treat as a deletion
+    for logical in gone:
         bp = blob_path(blob_name(logical))
         if bp.exists():
             bp.unlink()
@@ -526,6 +622,7 @@ def cmd_trust(a):
 def cmd_daemon(a):
     cfg = load_cfg()
     last_fp, last_change, last_sync, dirty = None, 0, 0, False
+    last_err = None
     while True:
         now = time.time()
         try:
@@ -535,26 +632,33 @@ def cmd_daemon(a):
             if (dirty and now - last_change >= cfg["debounce"]) or now - last_sync >= cfg["interval"]:
                 last_sync, dirty = now, False
                 sync(cfg)
-                last_fp = fingerprint(cfg)
+                last_fp, last_err = fingerprint(cfg), None
         except Abort as e:
-            log(f"sync failed: {e}")
-            last_sync = now
+            if str(e) != last_err:  # log/notify once per distinct failure
+                log(f"sync failed: {e}", notify=e.notify)
+            last_sync, last_err = now, str(e)
         except Exception as e:  # keep the daemon alive
-            log(f"unexpected error: {e!r}")
-            last_sync = now
+            if repr(e) != last_err:
+                log(f"unexpected error: {e!r}")
+            last_sync, last_err = now, repr(e)
         time.sleep(3)
 
 
 def cmd_status(a):
     cfg = load_cfg()
     st = load_state()
-    local = local_files(cfg)
+    locked = []
+    local = local_files(cfg, locked)
     pend = [k for k, p in local.items() if st["files"].get(k) != sha(p.read_bytes())]
     conflicts = [str(p) for p in Path(cfg["claude_dir"]).rglob("*.conflict-*")]
     print(f"machine: {cfg['machine']}\nremote: {cfg['remote']}\nbase: {st['base']}")
     print(f"tracked: {len(st['files'])}  local changes pending: {len(pend)}")
     for c in conflicts:
         print("conflict file:", c)
+    for d in locked:
+        print("locked (fscrypt), not synced until unlocked:", d)
+    if st.get("pending_del"):
+        print(f"remote deletions waiting for a locked/absent target: {len(st['pending_del'])}")
     if LOG_FILE.exists():
         print("--- log\n" + "".join(LOG_FILE.read_text().splitlines(True)[-5:]), end="")
 
@@ -615,7 +719,11 @@ def main():
     p = sub.add_parser("install")
     p.add_argument("--enable", action="store_true")
     p.set_defaults(fn=cmd_install)
-    for n, f in (("sync", lambda a: sync()), ("daemon", cmd_daemon), ("status", cmd_status)):
+    p = sub.add_parser("sync")
+    p.add_argument("--allow-mass-delete", action="store_true",
+                   help="push even if this cycle deletes most synced files")
+    p.set_defaults(fn=lambda a: sync(allow_mass_delete=a.allow_mass_delete))
+    for n, f in (("daemon", cmd_daemon), ("status", cmd_status)):
         sub.add_parser(n).set_defaults(fn=f)
     a = ap.parse_args()
     try:
