@@ -1,6 +1,6 @@
 ---
 name: claude-sync
-description: Check or drive the claude-sync daemon that keeps ~/.claude (CLAUDE.md, rules, agents, commands, settings, per-project memory; not skills or hooks, which each machine installs from packages) in sync across machines. Use when the user asks about sync status, a sync conflict, adding a new machine, or why settings/memory differ between machines.
+description: Check or drive the claude-sync daemon that keeps ~/.claude (CLAUDE.md, rules, agents, commands, output-styles, reference, auth-recipes, settings, per-project memory; not skills, hooks, bin, plans, package state, prompt history or backups, which stay per machine) in sync across machines. Use when the user asks about sync status, a sync conflict, adding a new machine, or why settings/memory differ between machines.
 ---
 
 # claude-sync
@@ -11,7 +11,7 @@ All commands are `claude-sync <cmd>` (installed at `~/.local/bin/claude-sync` by
 - **Status / why is X stale?** Run `claude-sync status`: shows pending local changes, `.conflict-*` files and the last log lines. If the daemon is down: `systemctl --user status claude-sync` (Linux) or `launchctl list | grep claude-sync` (macOS).
 - **What would sync?** `claude-sync sync --dry-run` lists every file one cycle would pull and push, and changes nothing. Works before `init`/`join` too, showing what a first sync would push. Run it before a first sync on a new machine.
 - **Force a cycle:** `claude-sync sync` (safe any time; takes a lock shared with the daemon).
-- **Conflicts:** markdown is merged line-wise, and where both sides edited the same lines both versions are kept (no conflict markers). JSON (e.g. `settings.json`) keeps the newer file and saves the other as `<file>.conflict-<machine>` next to it. Review the `.conflict-*` file, merge by hand, delete it. Never sync-delete these files for the user without asking.
+- **Conflicts:** markdown is merged line-wise, and where both sides edited the same lines both versions are kept (no conflict markers). JSON (e.g. `settings.json`) is merged key by key; a key changed differently on two machines takes the newer value, and the other file is saved as `<file>.conflict-<machine>` next to it. Review the `.conflict-*` file, merge by hand, delete it. Never sync-delete these files for the user without asking.
 - **New machine:** `claude-sync join <remote> --name <n>` there; on an approved machine `claude-sync approve <n>` (confirm the printed key matches); then on the new machine `claude-sync trust --yes && claude-sync sync && claude-sync install --enable`.
 - **Other machines see an unknown recipient:** sync refuses until the user verifies the key and runs `claude-sync trust`. Do not pass `--yes` on the user's behalf.
 - Everything in the remote is age-encrypted, including file names. Do not try to read the `data` branch directly.

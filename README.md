@@ -1,11 +1,11 @@
 # claude-sync
 
 Encrypted, watcher-driven sync of `~/.claude` (CLAUDE.md, rules, agents, commands,
-settings, per-project auto-memory) across machines. Dependencies: `git`, `age`, Python 3 (stdlib only).
+output styles, reference files, auth recipes, settings, per-project auto-memory) across machines. Dependencies: `git`, `age`, Python 3 (stdlib only).
 
 ## How it works
 - A user service polls the synced files (mtime/size, 5s debounce) and fetches the remote every 60s. No Claude hooks involved, so it also catches edits made outside Claude.
-- The `data` branch of this repo holds only age-encrypted blobs. File names are HMAC'd (key in an encrypted `salt.age`) and the real path lives inside each blob, so the remote reveals neither content nor structure.
+- The store is the `data` branch of a private git repo of its own, the `<remote>` given to `init` and `join`; not this repo, which holds only the code. It holds only age-encrypted blobs. File names are HMAC'd (key in an encrypted `salt.age`) and the real path lives inside each blob, so the remote reveals neither content nor structure.
 - Git never merges ciphertext. Each cycle: reset the local store to the remote → apply remote changes to the live tree (three-way merge on plaintext when both sides changed, base = the last synced commit) → re-encrypt local changes (only files whose plaintext hash changed) → push. A lost push race just repeats the cycle.
 - Per-project memory is keyed by git remote of the project (else the directory name), not by the machine-specific path, so it follows the project between checkouts. Memory for a project not yet present on a machine is held back and applied once a session has run there.
 
@@ -13,11 +13,18 @@ settings, per-project auto-memory) across machines. Dependencies: `git`, `age`, 
 | Synced | Not synced, and why |
 |---|---|
 | `CLAUDE.md`, `keybindings.json` | |
-| `rules/`, `agents/`, `commands/` | `skills/` and `hooks/`: everything in them is put there by a package's `install.sh` (or, for `skills/synced/`, by Claude Code from the account). A copied file would arrive without the rest of its install and at another machine's version; each machine installs its own packages. |
+| `rules/`, `agents/`, `commands/`, `output-styles/` | `skills/` and `hooks/`: everything in them is put there by a package's `install.sh` (or, for `skills/synced/`, by Claude Code from the account). A copied file would arrive without the rest of its install and at another machine's version; each machine installs its own packages. |
 | `settings.json`, except the keys in the next column, merged key by key | `hooks`, `statusLine`, `sandbox.excludedCommands` (written by package installers), `sandbox.network.allowedDomains` (written by maestro-drive's setup wizard, per network), `sandbox.filesystem.allowWrite` (a path only right on one machine). Each machine keeps its own; values for them in incoming settings are ignored. |
 | | `plugins/installed_plugins.json`, `plugins/known_marketplaces.json`: Claude Code's records of its own `plugins/cache/` and `plugins/marketplaces/` folders, which don't sync. `enabledPlugins` and `extraKnownMarketplaces` in `settings.json` make Claude Code on another machine clone the marketplaces and download the enabled plugins itself. |
-| `projects/*/memory/` | Transcripts (`projects/*/*.jsonl`) |
-| | Credentials, caches, `settings.local.json`, symlinks, `*.conflict-*` |
+| `reference/`, `auth-recipes/`: hand-written files `CLAUDE.md` tells Claude to read. They must hold nothing specific to one machine (paths, versions, addresses): `reference/this-machine.md` and `auth-recipes/bitbucket.md` are rewritten for that before the first sync. | `plans/`: plan-mode plans, read only by the session that wrote them. |
+| `projects/*/memory/`, work projects included | Transcripts and session data in project folders (`*.jsonl`, `<session-id>/` with subagent logs and tool results, `bridge-pointer.json`) |
+| | `bin/`: `claude-session`, from session-colour's installer, which also adds the shell alias that runs it |
+| | Package state: `voice-decision-pipeline/`, `statusline-state/`, `handoff-gate/`, `session-colors/`, `inventory-guard/`, `claude-guard-hooks/`. Each package's record of this machine's sessions and data. |
+| | Claude Code's working files: `history.jsonl` (prompt history, pasted text included), `sessions/`, `session-env/`, `shell-snapshots/`, `file-history/`, `jobs/`, `paste-cache/`, `uploads/`, `cache/`, `state/`, `stats-cache.json`, `mcp-needs-auth-cache.json`, `.last-cleanup`, `.last-update-result.json`, `telemetry/`, `downloads/`, `daemon*`, `ide/`, `bridge-spawn/`, `child-logs/`, `backups/`, `feedback/` |
+| | Backups: `settings.json.bak-*` (written by installers, or by hand), `CLAUDE.md.bak`. Undo copies of this machine's own files. |
+| | Credentials (`.credentials.json`), `settings.local.json`, symlinks, `*.conflict-*` |
+
+Anything in `~/.claude` not in the left column is not synced: the list of synced paths is fixed in `INCLUDE_FILES` and `INCLUDE_DIRS` in `bin/claude-sync`.
 
 Paths an older version synced and this one doesn't (`skills/`, `hooks/`, the two plugin records) stay in the store untouched: they are neither applied nor deleted, so machines still on the older version are not affected.
 
@@ -52,7 +59,7 @@ The extracted directory has to stay: `update.sh` re-runs the installer from it.
 ## Machines and keys
 Each machine has its own age key (`~/.config/claude-sync/key.txt`); the store is encrypted to every approved machine.
 
-    claude-sync init <remote> --name laptop       # first machine (creates the `data` branch)
+    claude-sync init <remote> --name laptop       # first machine; <remote> is an empty private repo (creates the `data` branch)
     ./install.sh                                  # starts the service
 
     claude-sync join <remote> --name desktop      # new machine: requests access

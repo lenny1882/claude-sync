@@ -288,11 +288,19 @@ class SyncTest(unittest.TestCase):
         c.write("skills/s/SKILL.md", "s\n")
         c.write("commands/c.md", "c\n")
         c.write("hooks/h.sh", "h\n")              # skills/ and hooks/ are not synced
+        c.write("output-styles/s.md", "s\n")
+        c.write("reference/r.md", "r\n")
+        c.write("auth-recipes/a.md", "a\n")
+        for rel in ("plans/p.md", "bin/b", "history.jsonl", "session-colors/green",
+                    "settings.json.bak-x", "CLAUDE.md.bak", "voice-decision-pipeline/x.json"):
+            c.write(rel, "x\n")                   # per machine, never synced
         c.write("settings.local.json", "{}")       # never synced
         c.write("projects/-p/t.jsonl", "{}\n")     # transcripts never synced
         lines, out = self.dry_lines(c)
         self.assertIn("not configured", out)
-        self.assertEqual(lines, {"push new CLAUDE.md", "push new commands/c.md"}, out)
+        self.assertEqual(lines, {"push new CLAUDE.md", "push new commands/c.md",
+                                 "push new output-styles/s.md", "push new reference/r.md",
+                                 "push new auth-recipes/a.md"}, out)
         self.assertFalse((c.home / ".config").exists())
         self.assertFalse((c.home / ".local").exists())
 
@@ -339,13 +347,13 @@ class SyncTest(unittest.TestCase):
             d.mkdir(parents=True)
             subprocess.run(["git", "init", "-q", str(d)], check=True)
             subprocess.run(["git", "-C", str(d), "remote", "add", "origin",
-                            "git@bitbucket.org:me/relay-api.git"], check=True)
+                            "git@bitbucket.org:me/some-api.git"], check=True)
             return d
-        da = clone(self.a, "dev/svc_mesh-connect/relay-api")  # "_" and "-" both become "-"
+        da = clone(self.a, "dev/team_app-x/some-api")  # "_" and "-" both become "-"
         pa = self.a.path("projects/" + re.sub(r"[^A-Za-z0-9]", "-", str(da)))
         (pa / "memory").mkdir(parents=True)                    # no transcript in it
         (pa / "memory" / "m.md").write_text("from a\n")
-        db = clone(self.b, "repos/relay-api")
+        db = clone(self.b, "repos/some-api")
         pb = self.b.path("projects/" + re.sub(r"[^A-Za-z0-9]", "-", str(db)))
         pb.mkdir(parents=True)
         (pb / "s.jsonl").write_text(json.dumps({"cwd": str(db)}) + "\n")
@@ -355,7 +363,7 @@ class SyncTest(unittest.TestCase):
     def test_skills_and_hooks_from_an_older_version_are_left_alone(self):
         old = Path(self.td.name) / "claude-sync-old"  # a version that still synced them
         old.write_text(BIN.read_text().replace(
-            'INCLUDE_DIRS = ["rules", "agents", "commands"]',
+            'INCLUDE_DIRS = ["rules", "agents", "commands", "output-styles", "reference", "auth-recipes"]',
             'INCLUDE_DIRS = ["rules", "skills", "agents", "commands", "hooks"]'))
         self.a.bin = old
         self.a.write("CLAUDE.md", "x\n")

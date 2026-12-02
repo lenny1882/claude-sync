@@ -42,7 +42,12 @@ LOCAL_ONLY_SETTINGS = [("hooks",), ("statusLine",),
 # package's install.sh (or, for skills/synced/, by Claude Code itself), and a
 # copied file arrives without the rest of its install and at another
 # machine's version. Each machine installs its own packages.
-INCLUDE_DIRS = ["rules", "agents", "commands"]
+# output-styles/, reference/ and auth-recipes/ are written by hand and read by
+# CLAUDE.md or settings.json (outputStyle) on every machine. Not synced, each
+# machine's own: plans/ (read only by the session that wrote it), bin/ and
+# package state folders (installer output and per-session state), Claude
+# Code's working files, and backups.
+INCLUDE_DIRS = ["rules", "agents", "commands", "output-styles", "reference", "auth-recipes"]
 
 
 def in_scope(logical):
