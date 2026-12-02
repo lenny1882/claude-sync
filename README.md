@@ -24,20 +24,54 @@ As a backstop, a cycle that would delete ≥3 synced files *and* more than half 
 ## Conflicts
 Markdown: line-wise merge; same-line edits keep both versions (no markers). JSON/binary: newer wins, loser saved as `<file>.conflict-<machine>` (never synced) and a desktop notification is sent where `notify-send` exists.
 
+## Install
+Needs `git` (any version), `age` and `age-keygen`, Python 3.8 or later, and `jq` for the installer. Install from the newest release into your tools directory:
+
+    curl -fsSL https://github.com/lenny1882/claude-sync/releases/latest/download/claude-sync.tar.gz | tar -xz
+    cd claude-sync && ./install.sh
+
+This places `~/.local/bin/claude-sync` and the skill at `~/.claude/skills/claude-sync`, and writes the user service (systemd unit on Linux, launchd agent on macOS). The service is only started once the machine is configured with `init` or `join`; run `./install.sh` again after that. The installer is safe to re-run and is how you upgrade; `./install.sh --link` symlinks a checkout instead, so edits are live.
+
+The extracted directory has to stay: `update.sh` re-runs the installer from it.
+
 ## Machines and keys
 Each machine has its own age key (`~/.config/claude-sync/key.txt`); the store is encrypted to every approved machine.
 
     claude-sync init <remote> --name laptop       # first machine (creates the `data` branch)
-    claude-sync install --enable                  # systemd user unit / launchd agent + skill link
+    ./install.sh                                  # starts the service
 
     claude-sync join <remote> --name desktop      # new machine: requests access
     claude-sync approve desktop                   # on an approved machine: re-keys the store
     claude-sync trust --yes                       # on the new machine (and any other existing one)
-    claude-sync sync && claude-sync install --enable
+    claude-sync sync && ./install.sh
 
 Machines refuse to encrypt to recipients they have not locally trusted, so write access to the remote alone cannot add a reader. Revoking a machine means removing its `recipients/*.pub`, re-keying, and rotating anything it could already read (old commits stay decryptable by it).
 
 ## Commands
-`init`, `join`, `approve`, `trust`, `sync`, `daemon`, `status`, `install`. Run `python3 tests/test_sync.py` for the test suite (two simulated machines). When run as root on Linux, it also re-runs everything on a loop-mounted ext4 with real fscrypt and adds lock/unlock tests. Otherwise those are skipped.
+`init`, `join`, `approve`, `trust`, `sync`, `daemon`, `status`, `install`. `install` writes the service file without the package installer (`--enable` starts it); `./install.sh` calls it for you.
 
 An optional `SessionStart` hook running `claude-sync sync` is only useful on ephemeral machines without a service manager; it is deliberately not installed.
+
+## Update
+
+    ./update.sh            check, ask, upgrade, reinstall
+    ./update.sh --check    report what is available and stop
+
+Reads the newest GitHub Release, so drafts and pre-releases are skipped. Stops the service before unpacking and starts it again from the reinstall. A notice at Claude Code session start says when a newer release is waiting.
+
+## Uninstall
+
+    ./uninstall.sh                 ask before editing settings.json
+    ./uninstall.sh --keep-settings leave settings.json alone
+
+Stops and removes the service, the executable and the skill. The age key (`~/.config/claude-sync`) and the store (`~/.local/state/claude-sync`) are kept, so a reinstall resumes without a new `join`.
+
+## Tests
+
+    ./test/run-tests.sh
+
+Runs the installer tests and `test/test_sync.py` (two simulated machines), with `HOME` and `CLAUDE_DIR` redirected into a temp directory. When `test_sync.py` runs as root on Linux, it also re-runs everything on a loop-mounted ext4 with real fscrypt and adds lock/unlock tests. Otherwise those are skipped.
+
+## Releasing
+
+`/release` in this repo: bump `VERSION` on `main`, merge into `release/vX.x`, tag there. The tag is what publishes it. See `.claude/skills/release/SKILL.md`.
