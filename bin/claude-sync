@@ -546,7 +546,8 @@ def cmd_init(a):
         raise Abort(f"{a.remote} already has a `{BRANCH}` branch; use `join`")
     shutil.rmtree(STORE, ignore_errors=True)
     STORE.mkdir(parents=True)
-    git("init", "-q", "-b", BRANCH)
+    git("init", "-q")
+    git("symbolic-ref", "HEAD", f"refs/heads/{BRANCH}")  # `init -b` needs git >= 2.28
     git("remote", "add", "origin", a.remote)
     (STORE / "recipients").mkdir()
     (STORE / "recipients" / f"{cfg['machine']}.pub").write_text(pub + "\n")
