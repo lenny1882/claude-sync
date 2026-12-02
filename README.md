@@ -23,7 +23,7 @@ Paths an older version synced and this one doesn't (`skills/`, `hooks/`, the two
 
 A project's memory folder is matched to its clone through a transcript's working directory. When the folder has no transcripts left, the clone is found from the folder name: Claude Code turns `/`, `_`, `.` and other characters into `-`, so each `-` is tried as each of them, and a reading is used only if it is a directory on this machine and the only one. Each machine does this against its own disk, so clone locations need not match between machines. If no reading exists (the clone was deleted), memory is keyed by the folder name and is applied only where that folder name exists.
 
-**Work projects** (not implemented yet): memory for projects on an employer's remote must sync only between that employer's machines, through storage the employer controls, and never to the personal remote. See [docs/work-store.md](docs/work-store.md).
+Memory for work projects syncs to the same store as everything else: it is age-encrypted before it leaves the machine, the store's remote is private, and only approved machines can decrypt it.
 
 ## Missing and locked files
 A file that can't be seen is not treated as deleted when:
