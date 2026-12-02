@@ -3,6 +3,7 @@
 import json, os, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
+sys.dont_write_bytecode = True  # no __pycache__ in the checkout
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fscrypt_util
 

@@ -1,0 +1,81 @@
+name: Release
+
+# Cutting a release is: push a vX.Y.Z tag from its release/vX.x branch. This
+# turns that tag into a GitHub Release with auto-generated notes, which is
+# what update.sh and lib/update-check.sh read via /releases/latest.
+#
+# GitHub fires this on any vX.Y.Z tag push, regardless of branch — a tag push
+# and a branch push are separate ref events, so `on.push` can't require the
+# tag to belong to a particular branch on its own, and a workflow-side check
+# would need the full git history just to answer that. Instead the guarantee
+# is process, not CI: the /release skill (.claude/skills/release/SKILL.md) is
+# the only place tags get created, and it only ever tags release/vX.x after
+# merging main into it. Follow that skill and this trigger is safe as-is.
+#
+# A tag with a hyphen (v1.2.0-rc1) is published as a pre-release, so it's
+# skipped by /releases/latest and won't be offered to anyone running the
+# stable update flow.
+#
+# This is the primary distribution method: install.sh/README point people at
+# a downloaded tarball rather than a git clone, and update.sh downloads this
+# same asset to upgrade. GitHub's own "Source code" links (attached to every
+# release for free) are just the repo checkout at the tag, .github/ and
+# .claude/ included — fine for developers, wrong to hand to someone who just
+# wants to install the tool. So this builds an install-only tarball (hooks/,
+# lib/, the three shell entry points, VERSION, README) instead, and uploads it
+# under a fixed filename so update.sh and the README's install one-liner can
+# both find it without knowing the version number in advance:
+# .../releases/latest/download/claude-sync.tar.gz always resolves to
+# the newest one, and .../releases/download/vX.Y.Z/claude-sync.tar.gz
+# to a specific one.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build install tarball
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The tagged files, plus whatever build() in manifest.sh makes and
+          # BUILD_OUTPUTS lists, for files that are generated, not committed.
+          stage=$(mktemp -d)
+          git archive --format=tar \
+            --prefix="claude-sync/" \
+            -o "$stage/files.tar" \
+            "$TAG" -- bin lib skills manifest.sh install.sh uninstall.sh update.sh VERSION README.md
+          tar -xf "$stage/files.tar" -C "$stage" && rm "$stage/files.tar"
+          export CLAUDE_DIR="$HOME/.claude"
+          if ( . ./manifest.sh && declare -F build >/dev/null ); then
+            ( . ./manifest.sh && build "${TAG#v}" )
+            for o in $( . ./manifest.sh && printf '%s\n' ${BUILD_OUTPUTS[@]+"${BUILD_OUTPUTS[@]}"} ); do
+              mkdir -p "$stage/claude-sync/$(dirname "$o")"
+              cp -r "$o" "$stage/claude-sync/$o"
+            done
+          fi
+          tar -czf "claude-sync.tar.gz" -C "$stage" "claude-sync"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          prerelease_flag=()
+          case "$TAG" in
+            *-*) prerelease_flag=(--prerelease) ;;
+          esac
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --generate-notes \
+            "${prerelease_flag[@]}" \
+            "claude-sync.tar.gz"

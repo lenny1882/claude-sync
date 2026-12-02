@@ -6,7 +6,7 @@ description: Check or drive the claude-sync daemon that keeps ~/.claude (CLAUDE.
 # claude-sync
 
 Syncing is done by a background watcher, not by hooks. This skill is only for inspecting and steering it.
-All commands are `claude-sync <cmd>` (script: `bin/claude-sync` in the claude-sync repo).
+All commands are `claude-sync <cmd>` (installed at `~/.local/bin/claude-sync` by the package's `install.sh`).
 
 - **Status / why is X stale?** Run `claude-sync status`: shows pending local changes, `.conflict-*` files and the last log lines. If the daemon is down: `systemctl --user status claude-sync` (Linux) or `launchctl list | grep claude-sync` (macOS).
 - **Force a cycle:** `claude-sync sync` (safe any time; takes a lock shared with the daemon).
