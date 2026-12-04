@@ -1,6 +1,6 @@
 ---
 name: claude-sync
-description: Check or drive the claude-sync daemon that keeps ~/.claude (CLAUDE.md, rules, agents, commands, output-styles, reference, auth-recipes, settings, per-project memory; not skills, hooks, bin, plans, package state, prompt history or backups, which stay per machine) in sync across machines. Use when the user asks about sync status, a sync conflict, adding a new machine, or why settings/memory differ between machines.
+description: Check or drive the claude-sync daemon that keeps ~/.claude (CLAUDE.md, rules, agents, commands, output-styles, reference, auth-recipes, settings, per-project memory; not skills, hooks, mods installed from a local folder, bin, plans, package state, prompt history or backups, which stay per machine) in sync across machines. Use when the user asks about sync status, a sync conflict, adding a new machine, or why settings/memory differ between machines.
 ---
 
 # claude-sync

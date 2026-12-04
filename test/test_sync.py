@@ -341,6 +341,52 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(self.b.read("CLAUDE.md"), "x\n")
         self.assertFalse(self.b.path("plugins").exists())
 
+    def _mods_settings(self, tools):
+        return {"extraKnownMarketplaces": {
+                    "gsd-plugin": {"source": {"source": "github", "repo": "x/gsd-plugin"}},
+                    "id-notes": {"source": {"source": "directory", "path": f"{tools}/id-notes"}}},
+                "enabledPlugins": {"gsd@gsd-plugin": True, "id-notes@id-notes": True}}
+
+    def test_mods_from_a_local_marketplace_stay_on_each_machine(self):
+        self.a.write("settings.json", json.dumps({"model": "opus", **self._mods_settings("/a/tools")}))
+        self.a.write("plugins/known_marketplaces.json", json.dumps(
+            {"dev": {"source": {"source": "file", "path": "/a/dev/marketplace.json"}}}))
+        s = json.loads(self.a.read("settings.json"))
+        s["enabledPlugins"]["devmod@dev"] = True         # marketplace known only to Claude Code
+        self.a.write("settings.json", json.dumps(s))
+        self.b.write("settings.json", json.dumps({"extraKnownMarketplaces": {
+            "id-notes": {"source": {"source": "directory", "path": "/b/tools/id-notes"}}},
+            "enabledPlugins": {"id-notes@id-notes": False}}))
+        self.a.cs("sync"); self.b.cs("sync")
+        b = json.loads(self.b.read("settings.json"))
+        self.assertEqual(b["model"], "opus")
+        self.assertEqual(b["extraKnownMarketplaces"], {         # GitHub arrives, b's own mod kept
+            "gsd-plugin": {"source": {"source": "github", "repo": "x/gsd-plugin"}},
+            "id-notes": {"source": {"source": "directory", "path": "/b/tools/id-notes"}}})
+        self.assertEqual(b["enabledPlugins"], {"gsd@gsd-plugin": True, "id-notes@id-notes": False})
+        b["theme"] = "dark"
+        self.b.write("settings.json", json.dumps(b))
+        self.b.cs("sync"); self.a.cs("sync")
+        a = json.loads(self.a.read("settings.json"))
+        self.assertEqual(a["theme"], "dark")
+        self.assertEqual(a["extraKnownMarketplaces"]["id-notes"]["source"]["path"],
+                         "/a/tools/id-notes")                  # a's own mod kept
+        self.assertEqual(a["enabledPlugins"], {"gsd@gsd-plugin": True,
+                                               "id-notes@id-notes": True, "devmod@dev": True})
+
+    def test_mod_entries_pushed_by_an_older_version_are_not_applied(self):
+        old = Path(self.td.name) / "claude-sync-old"  # a version that synced them
+        old.write_text(BIN.read_text().replace(
+            'LOCAL_MARKETPLACE_SOURCES = {"directory", "file"}', "LOCAL_MARKETPLACE_SOURCES = set()"))
+        self.a.bin = old
+        self.a.write("settings.json", json.dumps(self._mods_settings("/a/tools")))
+        self.b.write("settings.json", json.dumps({"model": "opus"}))
+        self.a.cs("sync"); self.b.cs("sync")
+        b = json.loads(self.b.read("settings.json"))
+        self.assertEqual(b["extraKnownMarketplaces"], {
+            "gsd-plugin": {"source": {"source": "github", "repo": "x/gsd-plugin"}}})
+        self.assertEqual(b["enabledPlugins"], {"gsd@gsd-plugin": True})
+
     def test_memory_without_transcripts_is_matched_by_its_folder_name(self):
         def clone(m, where):
             d = m.home / where

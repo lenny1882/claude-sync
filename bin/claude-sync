@@ -28,6 +28,10 @@ BRANCH = "data"
 # plugins/marketplaces/ folders, which do not sync, and rewrites them on every
 # marketplace refresh. enabledPlugins and extraKnownMarketplaces in
 # settings.json are what make another machine install the same plugins.
+# Entries for a marketplace read from a path on this machine (a mod or plugin
+# installed from the tools directory) stay on each machine, as hooks and
+# skills do: the path is only right here, and each machine installs its own.
+# Entries for GitHub, git and URL marketplaces sync.
 INCLUDE_FILES = ["CLAUDE.md", "settings.json", "keybindings.json"]
 
 # Keys of settings.json that stay on each machine. Installers write them
@@ -38,6 +42,8 @@ LOCAL_ONLY_SETTINGS = [("hooks",), ("statusLine",),
                        ("sandbox", "network", "allowedDomains"),
                        ("sandbox", "filesystem", "allowWrite"),
                        ("sandbox", "excludedCommands")]
+PLUGIN_SETTINGS = ["extraKnownMarketplaces", "enabledPlugins"]
+LOCAL_MARKETPLACE_SOURCES = {"directory", "file"}
 # skills/ and hooks/ are not synced: everything in them is put there by a
 # package's install.sh (or, for skills/synced/, by Claude Code itself), and a
 # copied file arrives without the rest of its install and at another
@@ -79,14 +85,59 @@ def _strip_local(obj):
     return obj
 
 
+def _local_marketplaces(obj, claude_dir=None):
+    """Names of marketplaces read from a path on this machine (source
+    `directory` or `file`): mods and plugins installed from a local folder,
+    such as the tools directory. Taken from extraKnownMarketplaces in `obj` and,
+    given claude_dir, from plugins/known_marketplaces.json, which holds the
+    marketplaces added with /plugin marketplace add."""
+    def scan(mkts):
+        if not isinstance(mkts, dict):
+            return set()
+        return {name for name, m in mkts.items() if isinstance(m, dict)
+                and isinstance(m.get("source"), dict)
+                and m["source"].get("source") in LOCAL_MARKETPLACE_SOURCES}
+    names = scan(obj.get("extraKnownMarketplaces"))
+    if claude_dir is not None:
+        try:
+            names |= scan(json.loads((claude_dir / "plugins" / "known_marketplaces.json").read_bytes()))
+        except (OSError, ValueError):
+            pass
+    return names
+
+
+def _is_local_plugin_entry(key, name, local):
+    """Whether entry `name` of settings key `key` belongs to a local marketplace."""
+    if key == "extraKnownMarketplaces":
+        return name in local
+    return "@" in name and name.rsplit("@", 1)[1] in local
+
+
+def _split_local_plugins(obj, local):
+    """Remove from `obj` the extraKnownMarketplaces and enabledPlugins entries
+    of the marketplaces in `local`, dropping a key left empty. Returns the
+    removed entries as {key: {name: value}}."""
+    removed = {}
+    for key in PLUGIN_SETTINGS:
+        entries = obj.get(key)
+        if not isinstance(entries, dict):
+            continue
+        for name in [n for n in entries if _is_local_plugin_entry(key, n, local)]:
+            removed.setdefault(key, {})[name] = entries.pop(name)
+        if not entries and key in removed:
+            obj.pop(key)
+    return removed
+
+
 def _dump_json(obj):
     return (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode()
 
 
 def export_bytes(logical, path):
     """What gets synced for a local file. For settings.json: the file without
-    its machine-local keys. None if settings.json is not valid JSON (skipped
-    until it is, rather than pushed whole)."""
+    its machine-local keys and local-marketplace plugin entries. None if
+    settings.json is not valid JSON (skipped until it is, rather than pushed
+    whole)."""
     data = path.read_bytes()
     if logical != "settings.json":
         return data
@@ -94,13 +145,17 @@ def export_bytes(logical, path):
         obj = json.loads(data)
     except ValueError:
         return None
-    return _dump_json(_strip_local(obj)) if isinstance(obj, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    _split_local_plugins(obj, _local_marketplaces(obj, path.parent))
+    return _dump_json(_strip_local(obj))
 
 
 def import_bytes(logical, path, incoming):
     """What gets written locally for synced bytes. For settings.json: the
-    incoming keys, with this machine's local-only keys kept from the current
-    file (and any that an older version pushed dropped)."""
+    incoming keys, with this machine's local-only keys and local-marketplace
+    plugin entries kept from the current file (and any that an older version
+    pushed dropped)."""
     if logical != "settings.json":
         return incoming
     try:
@@ -111,6 +166,14 @@ def import_bytes(logical, path, incoming):
         cur = json.loads(path.read_bytes()) if path.exists() else {}
     except ValueError:
         cur = {}
+    if not isinstance(cur, dict):
+        cur = {}
+    local = _local_marketplaces(obj) | _local_marketplaces(cur, path.parent)
+    _split_local_plugins(obj, local)
+    for key, entries in _split_local_plugins(dict(cur), local).items():
+        if not isinstance(obj.get(key), dict):
+            obj[key] = {}
+        obj[key].update(entries)
     for keys in LOCAL_ONLY_SETTINGS:
         src = cur
         for k in keys:
