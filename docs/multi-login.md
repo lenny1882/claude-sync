@@ -168,12 +168,18 @@ Anything started without `CLAUDE_CONFIG_DIR` uses `~/.claude` itself as a login:
 - `claude plugin ...` still runs with no login, and so do package installers: both should write to `~/.claude`, and a plugin installed that way records its real path.
 - Apps are not covered: each is pointed at a login when it is used (IDE extensions through their environment settings; the desktop app if it honours `CLAUDE_CONFIG_DIR`). Until then an app uses `~/.claude` as above.
 
+### Login folders get the same fscrypt protection as `~/.claude`
+- Shared files stay in `~/.claude`, so whatever is encrypted there today stays encrypted, and claude-sync's checks for locked folders are unchanged. A login's link into a locked folder fails to read until it is unlocked, as the folder itself does today.
+- A login's own entries move out to `~/.claude-<name>`, and they include the most sensitive files: `.credentials.json`, `history.jsonl` (prompts, pasted text included), `file-history/`, `paste-cache/`, `shell-snapshots/`. If `~/.claude` is encrypted as a whole, those are encrypted today. Moved out to a plain folder they would stay encrypted, but every new file Claude writes there would not.
+- So when `~/.claude` itself is encrypted, `login add` and `login migrate` make `~/.claude-<name>` empty, encrypt it with the same fscrypt protector, then move the login's entries in. A move between two folders with different policies becomes a copy, decrypted and encrypted again under the new folder's key: never plaintext, only slower for a large `file-history/`. Both refuse while `~/.claude` or the login folder is locked.
+- When only folders inside `~/.claude` are encrypted (`projects/`, `memory/`, `rules/`), the login's own entries are not encrypted today, and nothing extra is done.
+- `login check` reports a login folder less protected than `~/.claude`.
+
 ## Open questions
 - **Settings:** the `/config` check confirms the link holds; whether `env` from `--settings` merges with the shared `env` or replaces it.
 - **`CLAUDE.md`:** the edit checks confirm Claude keeps the link when it edits the file.
 - **Remote Control `--continue`:** with `projects/` shared, check that a login's `claude remote-control --continue` cannot reattach to a session another account started (the record is `bridge-pointer.json` in the project folder).
 - **Apps:** whether the desktop app honours `CLAUDE_CONFIG_DIR`, and how each IDE extension is given it, so each can be pointed at a login.
-- **fscrypt:** if `~/.claude` or folders in it are fscrypt-encrypted, a login's own entries moved out by `migrate` must not become plaintext copies. A move between folders with different policies falls back to a copy, so login folders need the same protection, and `migrate` refuses while any of them is locked.
 
 ## Relation to the package plan
 "Make every package a plugin, and one update reaches every login" (written for the tools on this machine, not in this repo) covers packages: skills, commands and hooks installed as plugins read from the tools folder, registered for every login through managed settings. That does not touch claude-sync's paths, except:
