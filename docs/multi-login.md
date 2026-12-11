@@ -30,7 +30,7 @@ Status: not implemented. This note records the plan and its open questions, so i
 ## How a login gets each shared path
 | Path | Route | Risk |
 |---|---|---|
-| `CLAUDE.md` | A link, so an edit made from any login reaches the one synced file. If a save replaces the link, or a login ever needs text of its own, that login's file becomes the import line `@<home>/.claude/CLAUDE.md` plus its own lines; an edit made there then stays in that login and does not sync. | Medium |
+| `CLAUDE.md` | A link, so an edit made from any login reaches the one synced file. A login's own text, if any, is a separate file passed by its alias (see "Decided"). | Medium |
 | Folders: `rules/`, `agents/`, `commands/`, `output-styles/`, `reference/`, `auth-recipes/`, `skills/`, `hooks/`, `plugins/`, `bin/`, ... | A link to the whole folder. A write through a linked folder lands in the real folder; a linked file can be replaced by a plain one when it is saved. | Low |
 | `projects/` (per-project memory) | A link to the whole folder. Transcripts are shared too, so `/resume` lists every login's sessions. claude-sync finds a project's memory through its transcripts, so it keeps working unchanged. | Medium |
 | `settings.json` | A link, if Claude Code keeps it when it saves settings. Otherwise, see below. | High |
@@ -53,7 +53,7 @@ Almost nothing belongs in a login's own `CLAUDE.md`. What usually differs betwee
 | Labels per login | Shared settings: org-label keys its labels by account. |
 | Preferences, working style, global rules | The shared `CLAUDE.md`. |
 
-A login's own text is only for something true of the account itself, whatever the project: who pays for it, or a smaller usage allowance. Even then it matters only if the same project is opened from more than one login. Until that comes up, every login links `CLAUDE.md`.
+A login's own text is only for something true of the account itself, whatever the project: who pays for it, or a smaller usage allowance. Even then it matters only if the same project is opened from more than one login. When it comes up, it goes in `~/.claude/login-settings/<name>.md`, passed by the alias; every login still links `CLAUDE.md`.
 
 ## The `claude-sync login` commands
 Part of claude-sync, because which entries are shared and which are a login's own sit next to what it syncs.
@@ -136,9 +136,19 @@ Item 2 of claude-skills' `repo-remote-control-server/BACKLOG.md` (servers under 
 - Sessions can write to `~/.claude`, and Remote Control's help says to keep its settings file where they cannot. Accepted: the file is only as writable as the rest of the shared folder, whose `settings.json` every session can already change.
 - Not chosen: keeping each file in its login's folder and teaching claude-sync to sync it per login. More code, and names still have to match.
 
+### `CLAUDE.md` is a link; a login's own text is a file its alias adds
+- Every login's `CLAUDE.md` is a link to `~/.claude/CLAUDE.md`, so an edit made from any login reaches the one synced file.
+- Text that belongs to one login goes in `~/.claude/login-settings/<name>.md`, next to its settings file, and syncs the same way. The alias adds it with `--append-system-prompt-file` (`claude --help`, Claude Code 2.1.345), which adds it to the end of the system prompt for that session:
+
+      alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work claude --settings ~/.claude/login-settings/work.json --append-system-prompt-file ~/.claude/login-settings/work.md'
+
+  `login add` adds each flag only when its file exists. Like `--settings`, only what is started with the flag gets the text: `rrc`/`rrcd` would need to pass it too, if `claude remote-control` takes the flag (not checked).
+- If Claude replaces the link when it edits the file, `login check` puts the link back and says so; the edit is then in the login's plain file, and is copied to the shared one before re-linking when the shared one has not changed since. Only if that keeps happening does a login's `CLAUDE.md` become the import line `@<home>/.claude/CLAUDE.md`, under which an edit stays in that login and does not sync.
+- To confirm: the two `CLAUDE.md` edit checks in `test/multi-login-check.sh`.
+
 ## Open questions
 - **Settings:** the `/config` check confirms the link holds; whether `env` from `--settings` merges with the shared `env` or replaces it.
-- **`CLAUDE.md` as a link or an import line:** decided by the edit checks.
+- **`CLAUDE.md`:** the edit checks confirm Claude keeps the link when it edits the file.
 - **Shared transcripts:** is `/resume` listing every login's sessions acceptable, or should only `memory/` folders be shared?
 - **`plugins/`:** shared, so a plugin installed in one login is installed in all; its records hold paths under `~/.claude`. Check Claude Code is happy reading them through a link from another folder.
 - **Starting Claude without a login chosen** (the desktop app, an IDE extension, a plain `claude`): it uses `~/.claude` itself as a login and would sign in there, putting credentials and working files in the shared folder. claude-sync does not sync them, but they are out of place. Either give each launcher a login, or make that fail visibly.
