@@ -87,8 +87,27 @@ On a new machine: install claude-sync, `init` or `join` (which fills `~/.claude`
 - The `login` commands above, and the list of a login's own entries.
 - Nothing else: claude-sync still syncs `~/.claude`, its store holds logical paths, and one-login, multi-login and not-yet-migrated machines share it.
 
+## Decided
+### Package state folders are shared
+Every package's state in `~/.claude` is shared by all logins; none goes on the list of a login's own entries. Checked against the eight package repos (package-kit, claude-impersonator, claude-hooks, claude-skills, claude-mods, claude-branch-guard, claude-notify, maestro-drive) on 11 Dec 2026:
+
+| Folder | Package | Holds | Verdict |
+|---|---|---|---|
+| `handoff-gate/` | handoff-gate (claude-hooks) | A decision and marker per session id, and a log | Shared |
+| `inventory-guard/` | inventory-guard (claude-hooks) | A "told" file per session id, cleared after 7 days | Shared |
+| `voice-decision-pipeline/` | voice-decision-pipeline (claude-impersonator) | The owner's corpus and builds: data about the person, not the account | Shared |
+| `skills/git-scrub/state/` | git-scrub (claude-skills) | Config per repo | Shared |
+| `claude-guard-hooks/` | claude-guard-hooks (claude-hooks) | Nothing: its last upgrade removes `pending/` | Leftover: delete before migrating |
+| `statusline-state/`, `session-colors/` | None of the eight; most likely the deprecated session-colour | | Leftover: delete before migrating, with `bin/claude-session` |
+
+- The hooks hard-code `$HOME/.claude/<name>`, not `CLAUDE_CONFIG_DIR`; in this layout that is the shared folder, so they work from every login as they are.
+- The kit's update-check state is in `~/.local/state/<package>`, outside `~/.claude`: per machine, as it should be.
+- org-label already reads the running login's `.claude.json` through `CLAUDE_CONFIG_DIR`.
+- Mods and the older installers install into `~/.claude`, so every login gets them.
+
+**Dependency: repo-remote-control-session and -server (`rrc`, `rrcd`).** Remote Control belongs to the account that starts it, and both assume one login: trust is written to `~/.claude.json`, servers' units start Claude without `CLAUDE_CONFIG_DIR` (so they would run as `~/.claude` itself), and state is keyed by repo alone. The change is item 2 in claude-skills' `packages/repo-remote-control-server/BACKLOG.md`; until it is made, use Remote Control from one login per machine, and not through `rrcd` servers.
+
 ## Open questions
-- **Package state folders** (`statusline-state/`, `session-colors/`, ...): installers put them in `~/.claude`, so by default every login shares them. Shared, or each login's own (added to the list)? Probably per package.
 - **Settings route 1 or 2:** decided by the `/config` check.
 - **`CLAUDE.md` as a link or an import line:** decided by the edit checks.
 - **Shared transcripts:** is `/resume` listing every login's sessions acceptable, or should only `memory/` folders be shared?
