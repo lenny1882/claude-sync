@@ -126,7 +126,8 @@ echo "Settings written through a linked settings.json"
 # out and shows the end of its output, so a slow or failing step can be seen.
 plug() {
   local t0=$SECONDS rc
-  out=$(cl plugin "$@" 2>&1); rc=$?
+  # </dev/null: a prompt would otherwise wait on the terminal, unseen, until the timeout
+  out=$(cl plugin "$@" 2>&1 </dev/null); rc=$?
   secs=$((SECONDS - t0))
   echo "  ($secs s) claude plugin $1 $2"
   if [ $rc -ne 0 ]; then
