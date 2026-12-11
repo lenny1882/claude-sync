@@ -15,6 +15,8 @@
 #   --keep         keep the temp folder to look at afterwards
 #   --no-model     only the checks that need no signed-in Claude (settings
 #                  writes through a link, via `claude plugin`)
+#
+# SKIP_PLUGINS=1 skips the `claude plugin` checks.
 #   --interactive  also ask you to make a change with /config in a real session
 #                  and check the settings link afterwards
 #
@@ -34,7 +36,7 @@ while [ $# -gt 0 ]; do
     --keep) KEEP=1; shift ;;
     --no-model) MODEL=0; shift ;;
     --interactive) INTERACTIVE=1; shift ;;
-    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -53,7 +55,9 @@ SHARED="$T/shared"      # ~/.claude: the shared files, for real
 LOGIN="$T/login"        # ~/.claude-<name>: CLAUDE_CONFIG_DIR for every run here
 PROJ="$T/proj"          # the project sessions run in
 MKT="$T/marketplace"    # an empty local plugin, for settings writes
-TIMEOUT=""; command -v timeout >/dev/null && TIMEOUT="timeout 300"
+# Caps: a session gets 300 s; a plugin command takes about a second, so 20 s.
+TIMEOUT=""; PTIMEOUT=""
+command -v timeout >/dev/null && { TIMEOUT="timeout 300"; PTIMEOUT="timeout 20"; }
 
 pass=0; fail=0; info=0; RESULTS=()
 ok()   { RESULTS+=("PASS  $1");          pass=$((pass+1)); echo "  PASS  $1"; }
@@ -127,7 +131,7 @@ echo "Settings written through a linked settings.json"
 plug() {
   local t0=$SECONDS rc
   # </dev/null: a prompt would otherwise wait on the terminal, unseen, until the timeout
-  out=$(cl plugin "$@" 2>&1 </dev/null); rc=$?
+  out=$(CLAUDE_CONFIG_DIR="$LOGIN" $PTIMEOUT claude plugin "$@" 2>&1 </dev/null); rc=$?
   secs=$((SECONDS - t0))
   echo "  ($secs s) claude plugin $1 $2"
   if [ $rc -ne 0 ]; then
@@ -137,20 +141,22 @@ plug() {
   fi
 }
 why=""
-if plug marketplace add "$MKT"; then
+if [ "${SKIP_PLUGINS:-0}" = 1 ]; then
+  note "settings writes by claude plugin" "skipped (SKIP_PLUGINS=1)"
+elif ! plug marketplace add "$MKT"; then
+  no "marketplace add" "$why (output above); skipping plugin install and disable"
+else
   check_link settings.json "marketplace add"
-else
-  no "marketplace add" "$why (output above)"
-fi
-if plug install check-plugin@multi-login-check --scope user; then
-  check_link settings.json "plugin install" '.enabledPlugins["check-plugin@multi-login-check"] == true'
-else
-  no "plugin install" "$why (output above)"
-fi
-if plug disable check-plugin@multi-login-check; then
-  check_link settings.json "plugin disable" '.enabledPlugins["check-plugin@multi-login-check"] == false'
-else
-  no "plugin disable" "$why (output above)"
+  if plug install check-plugin@multi-login-check --scope user; then
+    check_link settings.json "plugin install" '.enabledPlugins["check-plugin@multi-login-check"] == true'
+  else
+    no "plugin install" "$why (output above)"
+  fi
+  if plug disable check-plugin@multi-login-check; then
+    check_link settings.json "plugin disable" '.enabledPlugins["check-plugin@multi-login-check"] == false'
+  else
+    no "plugin disable" "$why (output above)"
+  fi
 fi
 if jq -e --arg v "$SETTING_WORD" '.env.MULTI_LOGIN_CHECK == $v' "$SHARED/settings.json" >/dev/null 2>&1; then
   ok "settings read through the link: existing keys survived every write"
