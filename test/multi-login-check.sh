@@ -49,8 +49,8 @@ else
 fi
 [ "$KEEP" = 1 ] || trap 'rm -rf "$T"' EXIT
 
-SHARED="$T/shared"      # ~/.claude-shared: the synced files, for real
-LOGIN="$T/login"        # ~/.claude-logins/<name>: CLAUDE_CONFIG_DIR for every run here
+SHARED="$T/shared"      # ~/.claude: the shared files, for real
+LOGIN="$T/login"        # ~/.claude-<name>: CLAUDE_CONFIG_DIR for every run here
 PROJ="$T/proj"          # the project sessions run in
 MKT="$T/marketplace"    # an empty local plugin, for settings writes
 TIMEOUT=""; command -v timeout >/dev/null && TIMEOUT="timeout 300"
