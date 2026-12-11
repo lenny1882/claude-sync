@@ -122,20 +122,34 @@ check_link() {  # name, label, jq test on the shared file (optional)
 # write: that shows the writer read the shared file through the link.
 echo
 echo "Settings written through a linked settings.json"
-if out=$(cl plugin marketplace add "$MKT" 2>&1); then
+# Runs a claude plugin command, timing it; on failure, says whether it timed
+# out and shows the end of its output, so a slow or failing step can be seen.
+plug() {
+  local t0=$SECONDS rc
+  out=$(cl plugin "$@" 2>&1); rc=$?
+  secs=$((SECONDS - t0))
+  echo "  ($secs s) claude plugin $1 $2"
+  if [ $rc -ne 0 ]; then
+    [ $rc = 124 ] && why="timed out after $secs s" || why="exit $rc after $secs s"
+    printf '%s\n' "$out" | tail -10 | sed 's/^/        | /'
+    return 1
+  fi
+}
+why=""
+if plug marketplace add "$MKT"; then
   check_link settings.json "marketplace add"
 else
-  no "marketplace add" "command failed: $(printf '%s' "$out" | tail -1)"
+  no "marketplace add" "$why (output above)"
 fi
-if out=$(cl plugin install check-plugin@multi-login-check --scope user 2>&1); then
+if plug install check-plugin@multi-login-check --scope user; then
   check_link settings.json "plugin install" '.enabledPlugins["check-plugin@multi-login-check"] == true'
 else
-  no "plugin install" "command failed: $(printf '%s' "$out" | tail -1)"
+  no "plugin install" "$why (output above)"
 fi
-if out=$(cl plugin disable check-plugin@multi-login-check 2>&1); then
+if plug disable check-plugin@multi-login-check; then
   check_link settings.json "plugin disable" '.enabledPlugins["check-plugin@multi-login-check"] == false'
 else
-  no "plugin disable" "command failed: $(printf '%s' "$out" | tail -1)"
+  no "plugin disable" "$why (output above)"
 fi
 if jq -e --arg v "$SETTING_WORD" '.env.MULTI_LOGIN_CHECK == $v' "$SHARED/settings.json" >/dev/null 2>&1; then
   ok "settings read through the link: existing keys survived every write"
