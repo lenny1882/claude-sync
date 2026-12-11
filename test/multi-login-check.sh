@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# multi-login-check: does Claude Code keep working when an extra login's
-# config folder points back at the shared files through links?
+# multi-login-check: does Claude Code keep working when a login's
+# config folder links to a shared folder holding the synced files?
 #
 # Answers the open questions in docs/multi-login.md before anything is built.
-# Everything happens in a scratch folder: a stand-in for ~/.claude ("shared"),
-# a thin login folder that links into it ("login"), and a project to run
-# sessions in. Your real ~/.claude and its login are never touched.
+# Everything happens in a scratch folder laid out as in the note: a shared
+# folder holding the synced files ("shared"), a login folder that links into
+# it ("login"), and a project to run sessions in. Your real ~/.claude and its logins are never touched.
 #
 #   test/multi-login-check.sh [--dir DIR] [--keep] [--no-model] [--interactive]
 #
@@ -49,8 +49,8 @@ else
 fi
 [ "$KEEP" = 1 ] || trap 'rm -rf "$T"' EXIT
 
-SHARED="$T/shared"      # stands in for ~/.claude, which holds the real files
-LOGIN="$T/login"        # an extra login: CLAUDE_CONFIG_DIR for every run here
+SHARED="$T/shared"      # ~/.claude-shared: the synced files, for real
+LOGIN="$T/login"        # ~/.claude-logins/<name>: CLAUDE_CONFIG_DIR for every run here
 PROJ="$T/proj"          # the project sessions run in
 MKT="$T/marketplace"    # an empty local plugin, for settings writes
 TIMEOUT=""; command -v timeout >/dev/null && TIMEOUT="timeout 300"

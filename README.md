@@ -44,7 +44,7 @@ As a backstop, a cycle that would delete ≥3 synced files *and* more than half 
 
 **fscrypt is not revocation for synced data.** Memory is also written as plaintext into every approved machine's `~/.claude`, and it stays in the store's history, which any holder of `~/.config/claude-sync/key.txt` can decrypt. Locking one machine's memory dir does not revoke that machine's access to it. Options, including a KMS wrapper, are in [docs/revocation.md](docs/revocation.md).
 
-**Several logins on one machine:** the plan for sharing what claude-sync syncs between logins, and a script to check it, are in [docs/multi-login.md](docs/multi-login.md).
+**Several logins on one machine:** the plan (equal logins sharing one folder of synced files, set up or migrated by `claude-sync login`), its open questions, and a script to check it, are in [docs/multi-login.md](docs/multi-login.md).
 
 ## Conflicts
 Markdown: line-wise merge; same-line edits keep both versions (no markers). JSON objects (`settings.json`, `keybindings.json`): merged key by key against the last synced version, so different keys changed on two machines both survive; a key changed differently on both takes the newer file's value, and the other file is saved as `<file>.conflict-<machine>` (never synced), with a desktop notification where `notify-send` exists. A new machine's first sync merges its own settings with the synced ones the same way. Other binary or unparseable files: newer wins, loser saved the same way.
