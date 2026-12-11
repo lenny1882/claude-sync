@@ -61,7 +61,7 @@ Part of claude-sync, because which entries are shared and which are a login's ow
 **`login add <name> [--env KEY=VALUE ...]`**: a new login, on a new machine or an existing one.
 1. Make `~/.claude` if it is missing (a new machine), and `~/.claude-<name>/`, private to you (mode 700).
 2. Link every shared entry of `~/.claude` into it. A correct link already there is left alone, so re-running is safe; anything else at that path stops the command, which says what is there and changes nothing.
-3. Write the login's alias, `claude-<name>`, with any `--env`, to `~/.config/claude-sync/logins.sh`. The shell profile sources that file; the line is added once.
+3. Write the login's alias, `claude-<name>`, with any `--env`, and `--settings ~/.claude/login-settings/<name>.json` if that file exists, to `~/.config/claude-sync/logins.sh`. The shell profile sources that file; the line is added once.
 4. Open Claude in the login for `/login` (`--no-login` prints the command instead).
 5. Check the links, as `login check` does.
 
@@ -81,6 +81,7 @@ On a new machine: install claude-sync, `init` or `join` (which fills `~/.claude`
 
 ## Changes to claude-sync
 - The `login` commands above, and the list of a login's own entries.
+- `login-settings/` added to the synced folders (`INCLUDE_DIRS`).
 - Nothing else: claude-sync still syncs `~/.claude`, its store holds logical paths, and one-login, multi-login and not-yet-migrated machines share it.
 
 ## Decided
@@ -124,16 +125,19 @@ Every package's state in `~/.claude` is shared by all logins; none goes on the l
 - Its help says to keep the file "where sessions can't write".
 - With it, sessions started from a project lose two things Remote Control otherwise turns on for them: auto-compact, and auto mode ahead of the machine's own settings. A per-login file used for Remote Control has to set what it wants of those itself.
 
-So item 2 of claude-skills' `repo-remote-control-server/BACKLOG.md` (servers under a chosen login) also needs: with a login recorded, `rrcd serve` and `rrc session` pass `--settings <that login's file>`, if it has one, along with `CLAUDE_CONFIG_DIR`.
+Item 2 of claude-skills' `repo-remote-control-server/BACKLOG.md` (servers under a chosen login) covers this: with a login recorded, `rrcd serve` and `rrc session` pass `--settings ~/.claude/login-settings/<login>.json`, when it exists, along with `CLAUDE_CONFIG_DIR`.
 
-**Syncing the per-login files.** A login lives on every machine where that account signs in, so its settings should follow it, but claude-sync syncs only `~/.claude`, and a file in `~/.claude-<name>/` would stay on one machine. Two ways:
-1. **Keep them in the shared folder:** `~/.claude/login-settings/<name>.json`, with the alias passing that path. Adding `login-settings/` to claude-sync's synced folders makes every machine get every login's file. Login names have to match between machines. Against: sessions can write to `~/.claude`, which Remote Control's help warns against for its settings file.
-2. **Keep each in its login's folder,** and teach claude-sync to sync it as a separate path per login. More code, and the same need for matching names.
+**Where the per-login files live: `~/.claude/login-settings/<name>.json`.** A login lives on every machine where its account signs in, so its settings follow it: they sit in the shared folder, and claude-sync syncs `login-settings/` with everything else. The alias passes the login's file:
 
-Leaning to 1: one place, synced with everything else, no new code beyond listing the folder.
+    alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work claude --settings ~/.claude/login-settings/work.json'
+
+- Login names have to match between machines: `work` on one machine is `work` on every other.
+- `login add` writes the alias with `--settings` only when the file exists; `login check` reports a file with no login and a login whose file appeared since its alias was written.
+- Sessions can write to `~/.claude`, and Remote Control's help says to keep its settings file where they cannot. Accepted: the file is only as writable as the rest of the shared folder, whose `settings.json` every session can already change.
+- Not chosen: keeping each file in its login's folder and teaching claude-sync to sync it per login. More code, and names still have to match.
 
 ## Open questions
-- **Settings:** the `/config` check confirms the link holds; whether `env` from `--settings` merges with the shared `env` or replaces it; where the per-login files live (leaning to `~/.claude/login-settings/`).
+- **Settings:** the `/config` check confirms the link holds; whether `env` from `--settings` merges with the shared `env` or replaces it.
 - **`CLAUDE.md` as a link or an import line:** decided by the edit checks.
 - **Shared transcripts:** is `/resume` listing every login's sessions acceptable, or should only `memory/` folders be shared?
 - **`plugins/`:** shared, so a plugin installed in one login is installed in all; its records hold paths under `~/.claude`. Check Claude Code is happy reading them through a link from another folder.
