@@ -176,8 +176,7 @@ Anything started without `CLAUDE_CONFIG_DIR` uses `~/.claude` itself as a login:
 - `login check` reports a login folder less protected than `~/.claude`.
 
 ## Open questions
-- **Settings:** the `/config` check confirms the link holds; the `env` check shows whether a login's `env` merges with the shared one or replaces it.
-- **`CLAUDE.md`:** the edit checks confirm Claude keeps the link when it edits the file.
+- **`claude plugin` hangs on the owner's machine:** `marketplace add`, run in a fresh config folder, ran until the 300 s cap with no output, signed in or not; it takes about a second in a cloud container. `login check` (plugin paths) and installing with no login rely on `claude plugin`, so find out what it waits for. The check script now caps it at 20 s, runs it with no terminal input, and `SKIP_PLUGINS=1` skips it.
 - **Remote Control `--continue`:** with `projects/` shared, check that a login's `claude remote-control --continue` cannot reattach to a session another account started (the record is `bridge-pointer.json` in the project folder).
 - **Apps:** whether the desktop app honours `CLAUDE_CONFIG_DIR`, and how each IDE extension is given it, so each can be pointed at a login.
 
@@ -207,4 +206,10 @@ Runs in a scratch folder laid out as above: a stand-in for `~/.claude` and one l
     test/multi-login-check.sh --dir ~/multi-login-check --interactive
     test/multi-login-check.sh --no-model                           # settings writes only
 
-Results so far: the settings-write checks passed on Linux with Claude Code 2.1.345 (each write kept the link and went to the shared file). The checks that need sign-in, including the `CLAUDE.md` edits, and `/config`, have not been run yet.
+Results, on the owner's Linux machine, 11 Dec 2026 (`SKIP_PLUGINS=1 ... --interactive`): 14 passed, none failed.
+- `settings.json` stays a link through sign-in and through `/model` saving a default model, and the change lands in the shared file. Settings route 1 (a link) holds; the merge route is not needed.
+- `CLAUDE.md` stays a link when Claude edits it, given the path or just asked, and the edit lands in the shared file.
+- `env` from a per-login `--settings` file merges with the shared `env` key by key, and the login's value wins for a variable set in both. A login's file needs only what differs.
+- Linked `rules/` are read; transcripts land in the shared `projects/`, which stays a link; a file written in the login's `memory/` lands in the shared one.
+- Auto-memory: Claude chose not to save, so nothing to conclude; the direct memory write covers the link.
+- Not run there: the settings writes by `claude plugin`, which hang (open questions). They passed in a cloud container with Claude Code 2.1.345.
