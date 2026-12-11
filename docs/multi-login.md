@@ -191,8 +191,13 @@ In a fresh config folder, `claude plugin marketplace add`, `install` and `disabl
 - Nothing here depends on it: `login check` edits `installed_plugins.json` itself, and installs with no login complete before the wait.
 - The check script caps plugin commands at 20 s, runs them with no terminal input, and `SKIP_PLUGINS=1` skips them.
 
+### Remote Control: one account per repo per machine at a time
+`claude remote-control` records its session in the project folder's `bridge-pointer.json` and resumes the session recorded there (with `--continue`, and, by a comment in `rrc`, on a plain start too). With `projects/` shared, every login reads the same pointer.
+- Only two accounts using Remote Control in one repo on one machine meet it: the second finds the first's pointer and tries to resume a session that belongs to the other account. That should be refused, not taken over: a failed start, not a leak. Not tested; it needs two accounts.
+- `rrc` already deletes a pointer no live Remote Control process holds (`clearPointer`, `rrc:111`), so a stale pointer from another login is cleared; one held by another login's live session is kept, and the start fails.
+- Accepted as a limit, like the "already served" limit one account already has. Item 2 of claude-skills' `repo-remote-control-server/BACKLOG.md` adds a clear refusal once servers and sessions know their login.
+
 ## Open questions
-- **Remote Control `--continue`:** with `projects/` shared, check that a login's `claude remote-control --continue` cannot reattach to a session another account started (the record is `bridge-pointer.json` in the project folder).
 - **Apps:** whether the desktop app honours `CLAUDE_CONFIG_DIR`, and how each IDE extension is given it, so each can be pointed at a login.
 
 ## Relation to the package plan
