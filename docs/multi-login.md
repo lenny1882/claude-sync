@@ -176,7 +176,7 @@ Anything started without `CLAUDE_CONFIG_DIR` uses `~/.claude` itself as a login:
 - `login check` reports a login folder less protected than `~/.claude`.
 
 ## Open questions
-- **Settings:** the `/config` check confirms the link holds; whether `env` from `--settings` merges with the shared `env` or replaces it.
+- **Settings:** the `/config` check confirms the link holds; the `env` check shows whether a login's `env` merges with the shared one or replaces it.
 - **`CLAUDE.md`:** the edit checks confirm Claude keeps the link when it edits the file.
 - **Remote Control `--continue`:** with `projects/` shared, check that a login's `claude remote-control --continue` cannot reattach to a session another account started (the record is `bridge-pointer.json` in the project folder).
 - **Apps:** whether the desktop app honours `CLAUDE_CONFIG_DIR`, and how each IDE extension is given it, so each can be pointed at a login.
@@ -197,6 +197,7 @@ Runs in a scratch folder laid out as above: a stand-in for `~/.claude` and one l
 | Claude editing `CLAUDE.md` from the login, by path and when just asked to, keeps the link and writes to the shared file (reported, not failed, if Claude declines the edit) | Yes |
 | Rules are read through a linked `rules/` | Yes |
 | A session gets `env` from the linked `settings.json` | Yes |
+| `env` from a per-login `--settings` file: reaches the session, merges with the shared `env` or replaces it, and wins for a variable set in both | Yes |
 | Transcripts land in the shared `projects/`, and the link stays | Yes |
 | A file written into the login's `memory/` lands in the shared one | Yes |
 | Auto-memory saves into the shared folder and a new session reads it back (reported, not failed, if Claude saves nothing) | Yes |

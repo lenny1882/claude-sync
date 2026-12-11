@@ -65,6 +65,7 @@ ask() { (cd "$PROJ" && cl -p "$@" 2>&1); }
 
 word() { printf '%s-%s%s' "$1" "$RANDOM" "$RANDOM"; }
 CLAUDEMD_WORD=$(word HERON); EDIT_WORD=$(word MOSS); ASKED_WORD=$(word FERN); RULES_WORD=$(word LANTERN); SETTING_WORD=$(word QUARTZ)
+SHARED_ENV=$(word OAK); LOGIN_ENV=$(word REED); BOTH_SHARED=$(word SLATE); BOTH_LOGIN=$(word TIDE)
 WRITE_WORD=$(word BRAMBLE); MEMORY_WORD=$(word CINDER)
 
 # ------------------------------------------------------------------ layout
@@ -204,6 +205,33 @@ else
             --allowedTools "Bash(printenv:*)")
   if printf '%s' "$out" | grep -q "$SETTING_WORD"; then ok "a session gets env from the linked settings.json"
   else no "settings read by a session" "value not in the reply: $(printf '%s' "$out" | tail -1)"; fi
+
+  # ------------------------------------ 4b. env from a per-login --settings file
+  # The shared settings.json sets two variables; the login's own file, passed
+  # with --settings as its alias would, sets one of the same name and one new
+  # one. Whether env merges key by key or is replaced whole is not documented.
+  echo
+  echo "env from a per-login --settings file"
+  mkdir -p "$SHARED/login-settings"
+  jq --arg s "$SHARED_ENV" --arg b "$BOTH_SHARED" \
+     '.env.MLC_SHARED_ONLY = $s | .env.MLC_BOTH = $b' "$SHARED/settings.json" > "$SHARED/settings.json.tmp" \
+    && cat "$SHARED/settings.json.tmp" > "$SHARED/settings.json" && rm -f "$SHARED/settings.json.tmp"
+  jq -n --arg l "$LOGIN_ENV" --arg b "$BOTH_LOGIN" '{env: {MLC_LOGIN_ONLY: $l, MLC_BOTH: $b}}' \
+    > "$SHARED/login-settings/check.json"
+  out=$(ask "Run this shell command and reply with its output only: printenv MLC_SHARED_ONLY MLC_LOGIN_ONLY MLC_BOTH" \
+            --allowedTools "Bash(printenv:*)" --settings "$SHARED/login-settings/check.json")
+  has() { printf '%s' "$out" | grep -q "$1"; }
+  if has "$LOGIN_ENV"; then ok "env: a variable only in the login's file reaches the session"
+  else no "env from --settings" "the login's variable is missing: --settings env not applied? ($(printf '%s' "$out" | tail -1))"; fi
+  if has "$SHARED_ENV" && has "$LOGIN_ENV"; then
+    ok "env: merged key by key (shared-only and login-only variables both set)"
+  elif has "$LOGIN_ENV"; then
+    note "env" "replaced whole: the login's env hides every shared variable; a login's file must repeat the shared env it needs"
+  fi
+  if has "$BOTH_LOGIN"; then ok "env: for a variable in both, the login's value wins"
+  elif has "$BOTH_SHARED"; then no "env precedence" "for a variable in both, the shared value won over --settings"
+  else no "env precedence" "the variable set in both is missing"; fi
+  [ -L "$LOGIN/settings.json" ] || no "settings.json link" "replaced during the env check"
 
   # ------------------------------------------- 5. linked projects/: transcripts
   echo
