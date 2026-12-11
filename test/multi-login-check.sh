@@ -285,14 +285,17 @@ else
   if [ "$INTERACTIVE" = 1 ]; then
     echo
     echo "/config in a real session"
-    echo "  Claude opens in the scratch login. Change any setting with /config"
-    echo "  (for example toggle a setting on or off), then /exit."
+    echo "  Claude opens in the scratch login. Change settings that are saved to"
+    echo "  settings.json (many /config options go to .claude.json instead):"
+    echo "    /model  - pick a different model and press Enter (not s), which saves it"
+    echo "    /config - change Output style, or any option, too"
+    echo "  then /exit."
     before=$(cksum < "$SHARED/settings.json")
     read -r -p "  Press Enter to open Claude... " _ </dev/tty
     (cd "$PROJ" && CLAUDE_CONFIG_DIR="$LOGIN" claude) </dev/tty
     if [ -L "$LOGIN/settings.json" ]; then
       if [ "$(cksum < "$SHARED/settings.json")" != "$before" ]; then ok "/config: link kept, change written to the shared file"
-      else note "/config" "link kept, but the shared file did not change (was a setting changed?)"; fi
+      else note "/config" "link kept, but the shared file did not change: the change went elsewhere (.claude.json), or none was saved"; fi
     else
       no "/config" "the link was replaced by a plain file"
     fi
