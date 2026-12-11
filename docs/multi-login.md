@@ -11,6 +11,7 @@ Status: not implemented. This note records the plan and its open questions, so i
 ## How logins work
 - A login is a config folder. Claude Code uses `~/.claude` unless `CLAUDE_CONFIG_DIR` names another folder. Nothing is chosen when Claude Code is installed.
 - Each folder holds its own `.credentials.json` and `.claude.json`. With `CLAUDE_CONFIG_DIR` set, `.claude.json` is inside the folder; without it, it is `~/.claude.json`.
+- This is the documented way to run several accounts: a folder and an alias per account (authentication docs, "Log in with multiple accounts"). It separates claude.ai logins. A Console (API) sign-in is stored outside the folder, in `~/.config/anthropic`, so two Console accounts are not kept apart without an API key.
 
 ## Layout
 ```
@@ -38,12 +39,7 @@ Status: not implemented. This note records the plan and its open questions, so i
 Which entries are a login's own is one list in claude-sync, kept next to the list of what it syncs (Claude Code's working files, already listed as not synced, plus `.credentials.json` and `.claude.json`). Every other entry in `~/.claude` is linked.
 
 ## Settings
-Shared settings could go three ways:
-1. **Link `settings.json`.** Simplest, and needs nothing from claude-sync. It works only if Claude Code saves through the link rather than replacing it.
-2. **claude-sync copies settings into each login.** `~/.claude/settings.json` stays the synced one; claude-sync merges the synced keys into each login's `settings.json` and picks up changes made there, with the key-by-key merge it already uses between machines. The most robust option, and real work in claude-sync.
-3. **Managed settings** (`/etc/claude-code/managed-settings.d/`). Not chosen: they override every login's own settings, so a `/config` change in a login neither sticks against them nor reaches the other logins; claude-sync would have to sync that file instead of `settings.json`; and it needs root once.
-
-Plan: route 1 if the checks below pass, else route 2. Managed settings are kept only for registering packages (change 2 of the package plan below). claude-sync already leaves those entries on each machine, because their source is a folder on that machine.
+Decided: `settings.json` is a link, and a login's own settings come from a file passed with `--settings`. See "Decided" below.
 
 ## What differs per login, and where it goes
 Almost nothing belongs in a login's own `CLAUDE.md`. What usually differs between logins depends on the project or on the identity used for git, not on the Claude account, and anything that matters is better enforced than written as advice:
@@ -107,8 +103,37 @@ Every package's state in `~/.claude` is shared by all logins; none goes on the l
 
 **Dependency: repo-remote-control-session and -server (`rrc`, `rrcd`).** Remote Control belongs to the account that starts it, and both assume one login: trust is written to `~/.claude.json`, servers' units start Claude without `CLAUDE_CONFIG_DIR` (so they would run as `~/.claude` itself), and state is keyed by repo alone. The change is item 2 in claude-skills' `packages/repo-remote-control-server/BACKLOG.md`; until it is made, use Remote Control from one login per machine, and not through `rrcd` servers.
 
+### Settings: a linked `settings.json`, and a per-login file passed with `--settings`
+- Every login's `settings.json` is a link to `~/.claude/settings.json`. `/config` (most options) and `/model` save there, so a change made in one login applies to all. Confirmed for settings writes by `claude plugin`; the `/config` check in `test/multi-login-check.sh --interactive` is still to run. If it replaces the link, claude-sync merges the shared settings into each login's own file instead, as it already does between machines.
+- Settings that must differ per login go in that login's own file, passed by its alias: `claude --settings <file>`. Command-line settings rank above user settings and below managed ones, for that session only. The docs say nothing about linking settings between config folders; they assume each folder has its own.
+- No environment variable stands in for `--settings`. Only what is started with the flag gets the file: the alias, and `rrc`/`rrcd` once they pass it (below). Anything else gets the shared settings alone.
+
+**Keys a `--settings` file can set** (settings and settings-reference docs, read 11 Dec 2026; the rule is the Scope column of the settings index):
+- Yes: keys whose scope is "Any file". Those that matter here: `permissions` (`allow`, `ask`, `deny`), `model`, `env`, `hooks`, `statusLine`, `enabledPlugins`, `extraKnownMarketplaces`, `outputStyle`, `apiKeyHelper`, `sandbox` (its top level, and some sub-keys marked "User or managed" that name `--settings`, such as `sandbox.credentials`). `env` is allowed by its scope, but the docs do not say so outright.
+- No: "Global config" keys, which live in `~/.claude.json` and are per login already (`autoConnectIde`, `diffTool`, `copyOnSelect` and the like); managed-only keys (`availableModelsMatch`, `deniedModels`, `modelPricing`, `sandbox.bwrapPath` and others); `prependPlugins` and `appendPlugins`.
+- Not stated: `worktree.location` (scope "User").
+
+**How it combines with the shared file:**
+- Lists combine. A login's `permissions.deny` adds to the shared rules; it cannot take away a shared `allow`. A deny rule wins over an allow rule, so adding denies is enough to fence a login off.
+- Hooks combine too: a login can add hooks, not remove shared ones.
+- Single values (`model`, `outputStyle`, `statusLine`): the login's file wins. Whether objects such as `env` merge key by key or are replaced whole is not documented; check before relying on it.
+- `/model` in a login still saves to the shared file. Where the login's file sets `model`, that wins in that login.
+
+**`rrc` and `rrcd`.** Both start `claude remote-control`: `rrc` with `--spawn session` (`rrc:126`), `rrcd serve` with `--spawn worktree` and the arguments stored in the repo's env file (`rrcd:443`). `claude remote-control` takes its own `--settings <file>` (`claude remote-control --help`, Claude Code 2.1.345):
+- It applies to the sessions the server starts, and is read once, at start: after a change, no session starts until the server restarts (`rrcd restart`).
+- Its help says to keep the file "where sessions can't write".
+- With it, sessions started from a project lose two things Remote Control otherwise turns on for them: auto-compact, and auto mode ahead of the machine's own settings. A per-login file used for Remote Control has to set what it wants of those itself.
+
+So item 2 of claude-skills' `repo-remote-control-server/BACKLOG.md` (servers under a chosen login) also needs: with a login recorded, `rrcd serve` and `rrc session` pass `--settings <that login's file>`, if it has one, along with `CLAUDE_CONFIG_DIR`.
+
+**Syncing the per-login files.** A login lives on every machine where that account signs in, so its settings should follow it, but claude-sync syncs only `~/.claude`, and a file in `~/.claude-<name>/` would stay on one machine. Two ways:
+1. **Keep them in the shared folder:** `~/.claude/login-settings/<name>.json`, with the alias passing that path. Adding `login-settings/` to claude-sync's synced folders makes every machine get every login's file. Login names have to match between machines. Against: sessions can write to `~/.claude`, which Remote Control's help warns against for its settings file.
+2. **Keep each in its login's folder,** and teach claude-sync to sync it as a separate path per login. More code, and the same need for matching names.
+
+Leaning to 1: one place, synced with everything else, no new code beyond listing the folder.
+
 ## Open questions
-- **Settings route 1 or 2:** decided by the `/config` check.
+- **Settings:** the `/config` check confirms the link holds; whether `env` from `--settings` merges with the shared `env` or replaces it; where the per-login files live (leaning to `~/.claude/login-settings/`).
 - **`CLAUDE.md` as a link or an import line:** decided by the edit checks.
 - **Shared transcripts:** is `/resume` listing every login's sessions acceptable, or should only `memory/` folders be shared?
 - **`plugins/`:** shared, so a plugin installed in one login is installed in all; its records hold paths under `~/.claude`. Check Claude Code is happy reading them through a link from another folder.
