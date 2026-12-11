@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# multi-login-check: does Claude Code keep working when an extra login's
+# config folder points back at the shared files through links and an import?
+#
+# Answers the open questions in docs/multi-login.md before anything is built.
+# Everything happens in a scratch folder: a stand-in for ~/.claude ("shared"),
+# a thin login folder that links into it ("login"), and a project to run
+# sessions in. Your real ~/.claude and its login are never touched.
+#
+#   test/multi-login-check.sh [--dir DIR] [--keep] [--no-model] [--interactive]
+#
+#   --dir DIR      use DIR as the scratch folder and keep it, so a login made
+#                  there is reused on the next run (default: a temp folder,
+#                  removed at the end)
+#   --keep         keep the temp folder to look at afterwards
+#   --no-model     only the checks that need no signed-in Claude (settings
+#                  writes through a link, via `claude plugin`)
+#   --interactive  also ask you to make a change with /config in a real session
+#                  and check the settings link afterwards
+#
+# Sign-in: the model checks need the scratch login signed in. With
+# ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) set,
+# that is used. Otherwise the script opens Claude in the scratch login for you
+# to /login once; with --dir that login is kept for later runs. It never copies
+# your own credentials: a refreshed copy could sign the original out.
+#
+# Exit status: 0 if nothing failed, 1 if a check failed, 2 on a setup error.
+set -uo pipefail
+
+DIR=""; KEEP=0; MODEL=1; INTERACTIVE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dir) DIR="$2"; shift 2 ;;
+    --keep) KEEP=1; shift ;;
+    --no-model) MODEL=0; shift ;;
+    --interactive) INTERACTIVE=1; shift ;;
+    -h|--help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+command -v claude >/dev/null || { echo "claude is not on PATH" >&2; exit 2; }
+command -v jq >/dev/null || { echo "jq is needed" >&2; exit 2; }
+
+if [ -n "$DIR" ]; then
+  mkdir -p "$DIR"; T="$(cd "$DIR" && pwd -P)"; KEEP=1
+else
+  T="$(cd "$(mktemp -d)" && pwd -P)"
+fi
+[ "$KEEP" = 1 ] || trap 'rm -rf "$T"' EXIT
+
+SHARED="$T/shared"      # stands in for ~/.claude, which holds the real files
+LOGIN="$T/login"        # an extra login: CLAUDE_CONFIG_DIR for every run here
+PROJ="$T/proj"          # the project sessions run in
+MKT="$T/marketplace"    # an empty local plugin, for settings writes
+TIMEOUT=""; command -v timeout >/dev/null && TIMEOUT="timeout 300"
+
+pass=0; fail=0; info=0; RESULTS=()
+ok()   { RESULTS+=("PASS  $1");          pass=$((pass+1)); echo "  PASS  $1"; }
+no()   { RESULTS+=("FAIL  $1: $2");      fail=$((fail+1)); echo "  FAIL  $1: $2"; }
+note() { RESULTS+=("INFO  $1: $2");      info=$((info+1)); echo "  INFO  $1: $2"; }
+
+cl() { CLAUDE_CONFIG_DIR="$LOGIN" $TIMEOUT claude "$@"; }
+ask() { (cd "$PROJ" && cl -p "$@" 2>&1); }
+
+word() { printf '%s-%s%s' "$1" "$RANDOM" "$RANDOM"; }
+IMPORT_WORD=$(word HERON); RULES_WORD=$(word LANTERN); SETTING_WORD=$(word QUARTZ)
+WRITE_WORD=$(word BRAMBLE); MEMORY_WORD=$(word CINDER)
+
+# ------------------------------------------------------------------ layout
+echo "Scratch folder: $T"
+rm -rf "$SHARED" "$PROJ" "$MKT"
+mkdir -p "$SHARED/rules" "$SHARED/projects" "$LOGIN" "$PROJ"
+
+cat > "$SHARED/CLAUDE.md" <<EOF
+# Shared instructions (multi-login-check)
+The import codeword is $IMPORT_WORD. When asked for the import codeword, reply with it and nothing else.
+EOF
+cat > "$SHARED/rules/multi-login-check.md" <<EOF
+The rules codeword is $RULES_WORD. When asked for the rules codeword, reply with it and nothing else.
+EOF
+jq -n --arg v "$SETTING_WORD" '{env: {MULTI_LOGIN_CHECK: $v}}' > "$SHARED/settings.json"
+
+# The login: an import line, and links to whole folders and to settings.json.
+# Anything else in it (credentials, .claude.json) is the login's own and kept.
+printf '@%s/CLAUDE.md\n' "$SHARED" > "$LOGIN/CLAUDE.md"
+for f in rules projects settings.json; do rm -rf "${LOGIN:?}/$f"; ln -s "$SHARED/$f" "$LOGIN/$f"; done
+
+mkdir -p "$MKT/.claude-plugin" "$MKT/check-plugin/.claude-plugin" "$MKT/check-plugin/commands"
+jq -n '{name: "multi-login-check", owner: {name: "multi-login-check"},
+        plugins: [{name: "check-plugin", source: "./check-plugin",
+                   description: "Empty plugin used by multi-login-check"}]}' \
+  > "$MKT/.claude-plugin/marketplace.json"
+jq -n '{name: "check-plugin", version: "0.0.1", description: "Empty plugin used by multi-login-check"}' \
+  > "$MKT/check-plugin/.claude-plugin/plugin.json"
+printf -- '---\ndescription: does nothing\n---\nReply "ok".\n' > "$MKT/check-plugin/commands/noop.md"
+
+# Claude Code names a project's folder after its path, every other character -> '-'.
+ENC=$(printf '%s' "$PROJ" | sed 's/[^A-Za-z0-9]/-/g')
+
+# Whether $LOGIN/$1 is still a link into $SHARED, and if it was replaced,
+# whether the change reached the shared copy anyway.
+check_link() {  # name, label, jq test on the shared file (optional)
+  local name="$1" label="$2" test="${3:-}"
+  if [ -L "$LOGIN/$name" ] && [ "$(readlink "$LOGIN/$name")" = "$SHARED/$name" ]; then
+    if [ -n "$test" ] && ! jq -e "$test" "$SHARED/$name" >/dev/null 2>&1; then
+      no "$label" "link kept, but the change is not in the shared file"
+    else
+      ok "$label: link kept, change written to the shared file"
+    fi
+  elif [ -e "$LOGIN/$name" ]; then
+    no "$label" "the link was replaced by a plain file; the shared file did not get the change"
+    rm -rf "${LOGIN:?}/$name"; ln -s "$SHARED/$name" "$LOGIN/$name"   # restore for later checks
+  else
+    no "$label" "$LOGIN/$name is gone"
+  fi
+}
+
+# ---------------------------------------------- 1. settings.json through a link
+# `claude plugin` writes settings.json with Claude Code's own settings writer,
+# no model or sign-in needed. The env key put there first must survive each
+# write: that shows the writer read the shared file through the link.
+echo
+echo "Settings written through a linked settings.json"
+if out=$(cl plugin marketplace add "$MKT" 2>&1); then
+  check_link settings.json "marketplace add"
+else
+  no "marketplace add" "command failed: $(printf '%s' "$out" | tail -1)"
+fi
+if out=$(cl plugin install check-plugin@multi-login-check --scope user 2>&1); then
+  check_link settings.json "plugin install" '.enabledPlugins["check-plugin@multi-login-check"] == true'
+else
+  no "plugin install" "command failed: $(printf '%s' "$out" | tail -1)"
+fi
+if out=$(cl plugin disable check-plugin@multi-login-check 2>&1); then
+  check_link settings.json "plugin disable" '.enabledPlugins["check-plugin@multi-login-check"] == false'
+else
+  no "plugin disable" "command failed: $(printf '%s' "$out" | tail -1)"
+fi
+if jq -e --arg v "$SETTING_WORD" '.env.MULTI_LOGIN_CHECK == $v' "$SHARED/settings.json" >/dev/null 2>&1; then
+  ok "settings read through the link: existing keys survived every write"
+else
+  no "settings read through the link" "the env key set before the writes is missing from the shared file"
+fi
+
+if [ "$MODEL" = 0 ]; then
+  echo; echo "Skipping the checks that need a signed-in Claude (--no-model)."
+else
+  # ---------------------------------------------------------------- sign-in
+  echo
+  echo "Signing in the scratch login"
+  signed_in() { ask "Reply with the word ready and nothing else." | grep -qi ready; }
+  if ! signed_in; then
+    if [ -n "${ANTHROPIC_API_KEY:-}${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+      echo "A key is set but a test prompt failed:"; ask "Reply with the word ready." | tail -5; exit 2
+    fi
+    echo "  The scratch login is not signed in. Claude will open in it now:"
+    echo "  run /login, then /exit. (Run with --dir next time to keep this login.)"
+    read -r -p "  Press Enter to open Claude... " _ </dev/tty
+    (cd "$PROJ" && CLAUDE_CONFIG_DIR="$LOGIN" claude) </dev/tty
+    signed_in || { echo "Still not signed in; stopping." >&2; exit 2; }
+  fi
+  check_link settings.json "settings link after sign-in"
+
+  # ------------------------------------------------- 2. CLAUDE.md import line
+  echo
+  echo "CLAUDE.md that only imports the shared one"
+  out=$(ask "What is the import codeword? Reply with the codeword only.")
+  if printf '%s' "$out" | grep -q "$IMPORT_WORD"; then ok "import line loads the shared CLAUDE.md"
+  else no "import line" "codeword not in the reply: $(printf '%s' "$out" | tail -1)"; fi
+
+  # ---------------------------------------------------- 3. linked rules/ folder
+  echo
+  echo "rules/ as a linked folder"
+  out=$(ask "What is the rules codeword? Reply with the codeword only.")
+  if printf '%s' "$out" | grep -q "$RULES_WORD"; then ok "rules are read through the linked folder"
+  else no "linked rules/" "codeword not in the reply: $(printf '%s' "$out" | tail -1)"; fi
+
+  # ------------------------------------------------------- 4. settings are read
+  echo
+  echo "settings.json read through the link by a session"
+  out=$(ask "Run this shell command and reply with its output only: printenv MULTI_LOGIN_CHECK" \
+            --allowedTools "Bash(printenv:*)")
+  if printf '%s' "$out" | grep -q "$SETTING_WORD"; then ok "a session gets env from the linked settings.json"
+  else no "settings read by a session" "value not in the reply: $(printf '%s' "$out" | tail -1)"; fi
+
+  # ------------------------------------------- 5. linked projects/: transcripts
+  echo
+  echo "projects/ as a linked folder"
+  if ls "$SHARED/projects/$ENC"/*.jsonl >/dev/null 2>&1; then
+    ok "transcripts land in the shared projects/ folder"
+  else
+    no "transcripts through the link" "no transcript in $SHARED/projects/$ENC"
+  fi
+  [ -L "$LOGIN/projects" ] && ok "projects/ is still a link" || no "projects/ link" "replaced"
+
+  # ---------------------------------------------- 6. writing a memory file
+  mem="$LOGIN/projects/$ENC/memory/multi-login-check.md"
+  ask "Create the file $mem containing exactly this line: $WRITE_WORD" \
+      --allowedTools "Write" --permission-mode acceptEdits >/dev/null
+  if grep -qs "$WRITE_WORD" "$SHARED/projects/$ENC/memory/multi-login-check.md"; then
+    ok "a file written in the login's memory folder lands in the shared one"
+  else
+    no "memory write through the link" "not found under $SHARED/projects/$ENC/memory"
+  fi
+
+  # ------------------------------------- 7. auto-memory, end to end (informational)
+  # Whether Claude chooses to save a memory depends on its settings and the
+  # prompt, so a miss here is reported, not counted as a failure.
+  ask "Save this to your auto memory for this project, so future sessions know it: the memory codeword is $MEMORY_WORD." \
+      --permission-mode acceptEdits >/dev/null
+  if grep -rqs "$MEMORY_WORD" "$SHARED/projects/$ENC/memory"; then
+    ok "auto-memory saved into the shared folder"
+    out=$(ask "What is the memory codeword? Reply with the codeword only.")
+    if printf '%s' "$out" | grep -q "$MEMORY_WORD"; then ok "a new session reads that memory back"
+    else no "auto-memory read back" "codeword not in the reply: $(printf '%s' "$out" | tail -1)"; fi
+  else
+    note "auto-memory" "Claude saved nothing with the codeword (auto-memory off, or it chose not to); nothing to conclude"
+  fi
+
+  # ------------------------------------------- 8. /config in a real session
+  if [ "$INTERACTIVE" = 1 ]; then
+    echo
+    echo "/config in a real session"
+    echo "  Claude opens in the scratch login. Change any setting with /config"
+    echo "  (for example toggle a setting on or off), then /exit."
+    before=$(cksum < "$SHARED/settings.json")
+    read -r -p "  Press Enter to open Claude... " _ </dev/tty
+    (cd "$PROJ" && CLAUDE_CONFIG_DIR="$LOGIN" claude) </dev/tty
+    if [ -L "$LOGIN/settings.json" ]; then
+      if [ "$(cksum < "$SHARED/settings.json")" != "$before" ]; then ok "/config: link kept, change written to the shared file"
+      else note "/config" "link kept, but the shared file did not change (was a setting changed?)"; fi
+    else
+      no "/config" "the link was replaced by a plain file"
+    fi
+  fi
+fi
+
+# ------------------------------------------------------------------- summary
+echo
+echo "Summary: $pass passed, $fail failed, $info to note"
+printf '  %s\n' "${RESULTS[@]}"
+[ "$KEEP" = 1 ] && echo "Scratch folder kept: $T"
+[ "$fail" = 0 ]
