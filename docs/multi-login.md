@@ -61,7 +61,7 @@ Part of claude-sync, because which entries are shared and which are a login's ow
 **`login add <name> [--env KEY=VALUE ...]`**: a new login, on a new machine or an existing one.
 1. Make `~/.claude` if it is missing (a new machine), and `~/.claude-<name>/`, private to you (mode 700).
 2. Link every shared entry of `~/.claude` into it. A correct link already there is left alone, so re-running is safe; anything else at that path stops the command, which says what is there and changes nothing.
-3. Write the login's alias, `claude-<name>`, with any `--env`, and `--settings ~/.claude/login-settings/<name>.json` if that file exists, to `~/.config/claude-sync/logins.sh`. The shell profile sources that file; the line is added once.
+3. Write the login's alias, `claude-<name>`, and the `claude` guard function (see "Decided"), with any `--env`, and `--settings ~/.claude/login-settings/<name>.json` if that file exists, to `~/.config/claude-sync/logins.sh`. The shell profile sources that file; the line is added once.
 4. Open Claude in the login for `/login` (`--no-login` prints the command instead).
 5. Check the links, as `login check` does.
 
@@ -161,11 +161,18 @@ Tested with Claude Code 2.1.345 and two scratch logins linking `plugins/` and `s
 
 So `login check` rewrites `~/.claude-<name>/plugins/` to `~/.claude/plugins/` in `installed_plugins.json`, and `login remove` runs it before removing anything. That also covers plugins installed inside a session with `/plugin`.
 
+### Starting Claude with no login chosen is refused in the terminal
+Anything started without `CLAUDE_CONFIG_DIR` uses `~/.claude` itself as a login: a plain `claude`, apps not given the variable, scripts and services. It can sign in there, with credentials and working files in `~/.claude` and its own `~/.claude.json`. Nothing leaks: those are a login's own entries, never linked into the named logins and never synced. But it is an unnamed login, easy to land in by accident.
+
+- `login add` also writes a `claude` shell function to `~/.config/claude-sync/logins.sh`. With no `CLAUDE_CONFIG_DIR` set, it refuses to start a session and lists the logins' aliases.
+- `claude plugin ...` still runs with no login, and so do package installers: both should write to `~/.claude`, and a plugin installed that way records its real path.
+- Apps are not covered: each is pointed at a login when it is used (IDE extensions through their environment settings; the desktop app if it honours `CLAUDE_CONFIG_DIR`). Until then an app uses `~/.claude` as above.
+
 ## Open questions
 - **Settings:** the `/config` check confirms the link holds; whether `env` from `--settings` merges with the shared `env` or replaces it.
 - **`CLAUDE.md`:** the edit checks confirm Claude keeps the link when it edits the file.
 - **Remote Control `--continue`:** with `projects/` shared, check that a login's `claude remote-control --continue` cannot reattach to a session another account started (the record is `bridge-pointer.json` in the project folder).
-- **Starting Claude without a login chosen** (the desktop app, an IDE extension, a plain `claude`): it uses `~/.claude` itself as a login and would sign in there, putting credentials and working files in the shared folder. claude-sync does not sync them, but they are out of place. Either give each launcher a login, or make that fail visibly.
+- **Apps:** whether the desktop app honours `CLAUDE_CONFIG_DIR`, and how each IDE extension is given it, so each can be pointed at a login.
 - **fscrypt:** if `~/.claude` or folders in it are fscrypt-encrypted, a login's own entries moved out by `migrate` must not become plaintext copies. A move between folders with different policies falls back to a copy, so login folders need the same protection, and `migrate` refuses while any of them is locked.
 
 ## Relation to the package plan
