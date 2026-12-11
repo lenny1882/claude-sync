@@ -142,7 +142,7 @@ Item 2 of claude-skills' `repo-remote-control-server/BACKLOG.md` (servers under 
 
       alias claude-work='CLAUDE_CONFIG_DIR=~/.claude-work claude --settings ~/.claude/login-settings/work.json --append-system-prompt-file ~/.claude/login-settings/work.md'
 
-  `login add` adds each flag only when its file exists. Like `--settings`, only what is started with the flag gets the text: `rrc`/`rrcd` would need to pass it too, if `claude remote-control` takes the flag (not checked).
+  `login add` adds each flag only when its file exists. Like `--settings`, only what is started with the flag gets the text. `claude remote-control` has no such flag (`--help`, Claude Code 2.1.345), so sessions started by `rrc`/`rrcd` do not get a login's text; anything they need goes in the shared `CLAUDE.md` or the project's.
 - If Claude replaces the link when it edits the file, `login check` puts the link back and says so; the edit is then in the login's plain file, and is copied to the shared one before re-linking when the shared one has not changed since. Only if that keeps happening does a login's `CLAUDE.md` become the import line `@<home>/.claude/CLAUDE.md`, under which an edit stays in that login and does not sync.
 - To confirm: the two `CLAUDE.md` edit checks in `test/multi-login-check.sh`.
 
