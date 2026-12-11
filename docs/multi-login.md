@@ -175,8 +175,23 @@ Anything started without `CLAUDE_CONFIG_DIR` uses `~/.claude` itself as a login:
 - When only folders inside `~/.claude` are encrypted (`projects/`, `memory/`, `rules/`), the login's own entries are not encrypted today, and nothing extra is done.
 - `login check` reports a login folder less protected than `~/.claude`.
 
+### Claude Code saves through links by design
+A debug log of `claude plugin marketplace add` in a login (`claude --debug-file`), on the owner's machine:
+
+    Writing through symlink: …/login/settings.json -> …/shared/settings.json
+    Writing to temp file: …/shared/settings.json.tmp.<pid>.<id>
+    Renaming …/shared/settings.json.tmp.<pid>.<id> to …/shared/settings.json
+    File …/shared/settings.json written atomically
+
+It follows the link, writes the temporary file beside the real file, and renames it over the real file, so the link is never replaced. That is why every link check passed, and it is the evidence for linking `settings.json` and `CLAUDE.md`.
+
+### `claude plugin` hangs on the owner's machine: not ours to fix
+In a fresh config folder, `claude plugin marketplace add`, `install` and `disable` do their work within a second (the marketplace is added and the setting saved), then never exit. The debug log ends at "Found 0 plugins"; in a cloud container the next step is "Remote settings: …", a request to Anthropic, after which it exits in about a second. So on that machine the remote-settings request never returns, signed in or not, and nothing times it out. Interactive sessions are not affected.
+- A Claude Code fault, worth reporting with `/bug` and the debug log. Until then, a plugin command there finishes its work and waits until stopped.
+- Nothing here depends on it: `login check` edits `installed_plugins.json` itself, and installs with no login complete before the wait.
+- The check script caps plugin commands at 20 s, runs them with no terminal input, and `SKIP_PLUGINS=1` skips them.
+
 ## Open questions
-- **`claude plugin` hangs on the owner's machine:** `marketplace add`, run in a fresh config folder, ran until the 300 s cap with no output, signed in or not; it takes about a second in a cloud container. `login check` (plugin paths) and installing with no login rely on `claude plugin`, so find out what it waits for. The check script now caps it at 20 s, runs it with no terminal input, and `SKIP_PLUGINS=1` skips it.
 - **Remote Control `--continue`:** with `projects/` shared, check that a login's `claude remote-control --continue` cannot reattach to a session another account started (the record is `bridge-pointer.json` in the project folder).
 - **Apps:** whether the desktop app honours `CLAUDE_CONFIG_DIR`, and how each IDE extension is given it, so each can be pointed at a login.
 
