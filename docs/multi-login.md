@@ -75,9 +75,9 @@ On a new machine: install claude-sync, `init` or `join` (which fills `~/.claude`
 5. Start the service again. claude-sync's folder is still `~/.claude` and no synced file moved, so the next sync has nothing to do.
 6. `--dry-run` lists each move and link, and does none.
 
-**`login check`**: check every login's links, and link any entry added to `~/.claude` since. Worth running after a Claude Code update, in case a new version replaces links when it saves; `status` runs it too.
+**`login check`**: check every login's links, link any entry added to `~/.claude` since, and rewrite plugin install paths recorded through a login to `~/.claude/plugins/`. Worth running after a Claude Code update, in case a new version replaces links when it saves; `status` runs it too.
 
-**`login remove <name>`**: remove the login's alias and folder. Its own files (credentials, `.claude.json`, history) are deleted only when confirmed; the links go, and nothing in `~/.claude` is touched.
+**`login remove <name>`**: run `login check`, then remove the login's alias and folder. Its own files (credentials, `.claude.json`, history) are deleted only when confirmed; the links go, and nothing in `~/.claude` is touched.
 
 ## Changes to claude-sync
 - The `login` commands above, and the list of a login's own entries.
@@ -152,11 +152,19 @@ Item 2 of claude-skills' `repo-remote-control-server/BACKLOG.md` (servers under 
 - claude-sync keeps finding a project's memory through its transcripts, which are all in `~/.claude/projects`.
 - Not chosen: linking each project's `memory/` folder. Claude Code makes project folders as sessions start, so the links would need adding as they appear, and claude-sync would fall back to matching memory by folder name.
 
+### `plugins/` is shared; `login check` fixes paths recorded through a login
+Tested with Claude Code 2.1.345 and two scratch logins linking `plugins/` and `settings.json` into a shared folder, no sign-in needed:
+- A plugin installed from one login is listed, installed and enabled, in the other at once. Its records (`installed_plugins.json`, `known_marketplaces.json`) and cache land in the shared folder.
+- The install path is recorded through the login it was installed from: `~/.claude-a/plugins/cache/...`, not `~/.claude/plugins/cache/...`. Installed with `CLAUDE_CONFIG_DIR=~/.claude`, it is recorded as the real path.
+- A plugin from a directory marketplace is read from its source folder, not the cache: with the installing login's folder gone, the other login still had it enabled. That covers the mods, and the kit's other packages if they become plugins (change 1 of the package plan).
+- A third-party plugin, from a GitHub, git or URL marketplace, runs from the cache through the recorded path, so it would break for every login if the login it was installed from were removed. Not tested here: it needs another repo fetched.
+
+So `login check` rewrites `~/.claude-<name>/plugins/` to `~/.claude/plugins/` in `installed_plugins.json`, and `login remove` runs it before removing anything. That also covers plugins installed inside a session with `/plugin`.
+
 ## Open questions
 - **Settings:** the `/config` check confirms the link holds; whether `env` from `--settings` merges with the shared `env` or replaces it.
 - **`CLAUDE.md`:** the edit checks confirm Claude keeps the link when it edits the file.
 - **Remote Control `--continue`:** with `projects/` shared, check that a login's `claude remote-control --continue` cannot reattach to a session another account started (the record is `bridge-pointer.json` in the project folder).
-- **`plugins/`:** shared, so a plugin installed in one login is installed in all; its records hold paths under `~/.claude`. Check Claude Code is happy reading them through a link from another folder.
 - **Starting Claude without a login chosen** (the desktop app, an IDE extension, a plain `claude`): it uses `~/.claude` itself as a login and would sign in there, putting credentials and working files in the shared folder. claude-sync does not sync them, but they are out of place. Either give each launcher a login, or make that fail visibly.
 - **fscrypt:** if `~/.claude` or folders in it are fscrypt-encrypted, a login's own entries moved out by `migrate` must not become plaintext copies. A move between folders with different policies falls back to a copy, so login folders need the same protection, and `migrate` refuses while any of them is locked.
 
