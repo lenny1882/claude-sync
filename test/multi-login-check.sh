@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # multi-login-check: does Claude Code keep working when an extra login's
-# config folder points back at the shared files through links and an import?
+# config folder points back at the shared files through links?
 #
 # Answers the open questions in docs/multi-login.md before anything is built.
 # Everything happens in a scratch folder: a stand-in for ~/.claude ("shared"),
@@ -64,7 +64,7 @@ cl() { CLAUDE_CONFIG_DIR="$LOGIN" $TIMEOUT claude "$@"; }
 ask() { (cd "$PROJ" && cl -p "$@" 2>&1); }
 
 word() { printf '%s-%s%s' "$1" "$RANDOM" "$RANDOM"; }
-IMPORT_WORD=$(word HERON); RULES_WORD=$(word LANTERN); SETTING_WORD=$(word QUARTZ)
+CLAUDEMD_WORD=$(word HERON); EDIT_WORD=$(word MOSS); ASKED_WORD=$(word FERN); RULES_WORD=$(word LANTERN); SETTING_WORD=$(word QUARTZ)
 WRITE_WORD=$(word BRAMBLE); MEMORY_WORD=$(word CINDER)
 
 # ------------------------------------------------------------------ layout
@@ -74,17 +74,16 @@ mkdir -p "$SHARED/rules" "$SHARED/projects" "$LOGIN" "$PROJ"
 
 cat > "$SHARED/CLAUDE.md" <<EOF
 # Shared instructions (multi-login-check)
-The import codeword is $IMPORT_WORD. When asked for the import codeword, reply with it and nothing else.
+The instructions codeword is $CLAUDEMD_WORD. When asked for the instructions codeword, reply with it and nothing else.
 EOF
 cat > "$SHARED/rules/multi-login-check.md" <<EOF
 The rules codeword is $RULES_WORD. When asked for the rules codeword, reply with it and nothing else.
 EOF
 jq -n --arg v "$SETTING_WORD" '{env: {MULTI_LOGIN_CHECK: $v}}' > "$SHARED/settings.json"
 
-# The login: an import line, and links to whole folders and to settings.json.
-# Anything else in it (credentials, .claude.json) is the login's own and kept.
-printf '@%s/CLAUDE.md\n' "$SHARED" > "$LOGIN/CLAUDE.md"
-for f in rules projects settings.json; do rm -rf "${LOGIN:?}/$f"; ln -s "$SHARED/$f" "$LOGIN/$f"; done
+# The login: links to CLAUDE.md, whole folders and settings.json. Anything
+# else in it (credentials, .claude.json) is the login's own and kept.
+for f in CLAUDE.md rules projects settings.json; do rm -rf "${LOGIN:?}/$f"; ln -s "$SHARED/$f" "$LOGIN/$f"; done
 
 mkdir -p "$MKT/.claude-plugin" "$MKT/check-plugin/.claude-plugin" "$MKT/check-plugin/commands"
 jq -n '{name: "multi-login-check", owner: {name: "multi-login-check"},
@@ -162,12 +161,34 @@ else
   fi
   check_link settings.json "settings link after sign-in"
 
-  # ------------------------------------------------- 2. CLAUDE.md import line
+  # ------------------------------------------------------ 2. linked CLAUDE.md
   echo
-  echo "CLAUDE.md that only imports the shared one"
-  out=$(ask "What is the import codeword? Reply with the codeword only.")
-  if printf '%s' "$out" | grep -q "$IMPORT_WORD"; then ok "import line loads the shared CLAUDE.md"
-  else no "import line" "codeword not in the reply: $(printf '%s' "$out" | tail -1)"; fi
+  echo "CLAUDE.md as a link"
+  out=$(ask "What is the instructions codeword? Reply with the codeword only.")
+  if printf '%s' "$out" | grep -q "$CLAUDEMD_WORD"; then ok "the linked CLAUDE.md is loaded"
+  else no "linked CLAUDE.md" "codeword not in the reply: $(printf '%s' "$out" | tail -1)"; fi
+
+  # An edit made from this login must reach the shared file and keep the link.
+  # Claude may decline to edit its own config folder; that is reported, since
+  # it says nothing about the link.
+  claude_md_edit() {  # label, word
+    if [ -L "$LOGIN/CLAUDE.md" ] && [ "$(readlink "$LOGIN/CLAUDE.md")" = "$SHARED/CLAUDE.md" ]; then
+      if grep -q "$2" "$SHARED/CLAUDE.md"; then ok "$1: link kept, edit written to the shared CLAUDE.md"
+      else note "$1" "no edit was made (refused or not attempted); nothing to conclude"; fi
+    elif [ -e "$LOGIN/CLAUDE.md" ]; then
+      no "$1" "the link was replaced by a plain file; the shared CLAUDE.md did not get the edit"
+      rm -f "$LOGIN/CLAUDE.md"; ln -s "$SHARED/CLAUDE.md" "$LOGIN/CLAUDE.md"
+    else
+      no "$1" "$LOGIN/CLAUDE.md is gone"
+    fi
+  }
+  ask "Append this line to the end of $LOGIN/CLAUDE.md: Edit check: $EDIT_WORD" \
+      --allowedTools "Read" "Edit" "Write" --permission-mode acceptEdits >/dev/null
+  claude_md_edit "CLAUDE.md edited by path" "$EDIT_WORD"
+  # The way it happens in practice: no path given, Claude finds the file.
+  ask "Add this line to the end of my user-level CLAUDE.md, the global one in your config folder, not a project one: Asked check: $ASKED_WORD" \
+      --allowedTools "Read" "Edit" "Write" --permission-mode acceptEdits >/dev/null
+  claude_md_edit "CLAUDE.md edited when asked" "$ASKED_WORD"
 
   # ---------------------------------------------------- 3. linked rules/ folder
   echo
