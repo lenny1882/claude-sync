@@ -17,6 +17,7 @@ output styles, reference files, auth recipes, settings, per-project auto-memory)
 | `settings.json`, except the keys in the next column, merged key by key | `hooks`, `statusLine`, `sandbox.excludedCommands` (written by package installers), `sandbox.network.allowedDomains` (written by maestro-drive's setup wizard, per network), `sandbox.filesystem.allowWrite` (a path only right on one machine), and the `extraKnownMarketplaces` and `enabledPlugins` entries of a marketplace read from a path on this machine (source `directory` or `file`: mods and plugins installed from the tools directory, or added with `/plugin marketplace add` from a local folder). Each machine keeps its own and installs its own mods, as with hooks and skills; values for them in incoming settings are ignored. |
 | | `plugins/installed_plugins.json`, `plugins/known_marketplaces.json`: Claude Code's records of its own `plugins/cache/` and `plugins/marketplaces/` folders, which don't sync. The rest of `plugins/` doesn't sync either: `data/` (each plugin's data on this machine), `store/`, `synced/`, `plugin-catalog-cache.json`, `plugin-directory-cache-v2.json`, `.last_inuse_sweep`. `enabledPlugins` and `extraKnownMarketplaces` in `settings.json` make Claude Code on another machine clone the marketplaces and download the enabled plugins itself, for GitHub, git and URL marketplaces. |
 | | `dev-mods/`: Claude Code's per-session folders where mods are built, one per session id. A finished mod is installed from the tools directory on each machine. |
+| `login-settings/`: each login's own settings (`<name>.json`) and text (`<name>.md`), passed by its launcher |  |
 | `reference/`, `auth-recipes/`: hand-written files `CLAUDE.md` tells Claude to read. They must hold nothing specific to one machine (paths, versions, addresses): `reference/this-machine.md` and `auth-recipes/bitbucket.md` are rewritten for that before the first sync. | `plans/`: plan-mode plans, read only by the session that wrote them. |
 | `projects/*/memory/`, work projects included | Transcripts and session data in project folders (`*.jsonl`, `<session-id>/` with subagent logs and tool results, `bridge-pointer.json`) |
 | | `bin/`: `claude-session`, from session-colour's installer, which also adds the shell alias that runs it |
@@ -44,7 +45,7 @@ As a backstop, a cycle that would delete ≥3 synced files *and* more than half 
 
 **fscrypt is not revocation for synced data.** Memory is also written as plaintext into every approved machine's `~/.claude`, and it stays in the store's history, which any holder of `~/.config/claude-sync/key.txt` can decrypt. Locking one machine's memory dir does not revoke that machine's access to it. Options, including a KMS wrapper, are in [docs/revocation.md](docs/revocation.md).
 
-**Several logins on one machine:** the plan (`~/.claude` holds the shared files, and each login is `~/.claude-<name>` linking into it, set up or migrated by `claude-sync login`), its open questions, and a script to check it, are in [docs/multi-login.md](docs/multi-login.md).
+**Several logins on one machine:** `~/.claude` holds the shared files and is what syncs; nobody signs in there. Each login is `~/.claude-<name>`, holding its own sign-in and working files and a link to everything else in `~/.claude`, and is started with its launcher `claude-<name>`. `claude-sync login add <name>` makes one; `login migrate <name>` turns a machine's existing single login into one. The design and its decisions are in [docs/multi-login.md](docs/multi-login.md).
 
 ## Conflicts
 Markdown: line-wise merge; same-line edits keep both versions (no markers). JSON objects (`settings.json`, `keybindings.json`): merged key by key against the last synced version, so different keys changed on two machines both survive; a key changed differently on both takes the newer file's value, and the other file is saved as `<file>.conflict-<machine>` (never synced), with a desktop notification where `notify-send` exists. A new machine's first sync merges its own settings with the synced ones the same way. Other binary or unparseable files: newer wins, loser saved the same way.
@@ -73,9 +74,11 @@ Each machine has its own age key (`~/.config/claude-sync/key.txt`); the store is
 Machines refuse to encrypt to recipients they have not locally trusted, so write access to the remote alone cannot add a reader. Revoking a machine means removing its `recipients/*.pub`, re-keying, and rotating anything it could already read (old commits stay decryptable by it).
 
 ## Commands
-`init`, `join`, `approve`, `trust`, `sync`, `daemon`, `status`, `install`.
+`init`, `join`, `approve`, `trust`, `sync`, `daemon`, `status`, `install`, `login`.
 
 `sync --dry-run` lists what one cycle would pull (new, update, merge, restore, delete, held back) and push (new, update, delete), with sizes, the local path of each memory file, the locked directories it skips, and whether the mass-deletion backstop would stop it. It changes nothing: the remote is fetched into a throwaway clone of the store, merges are not run, and the state file is not written. On a machine not yet configured it shows what a first sync of `~/.claude` would push. Run it before the first sync on a new machine.
+
+`login add <name> [--env KEY=VALUE ...]`, `login migrate <name> [--dry-run]`, `login check [--dry-run]`, `login list`, `login remove <name> [--yes]`: several logins on one machine, each `~/.claude-<name>` linking into `~/.claude`, started with `claude-<name>`. A `claude` with no login chosen is refused in the terminal. See [docs/multi-login.md](docs/multi-login.md).
 
 `install` writes the service file without the package installer (`--enable` starts it); `./install.sh` calls it for you.
 

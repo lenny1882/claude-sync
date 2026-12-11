@@ -43,7 +43,7 @@ service_stop() {
 verify_probe() {
   local bin="$HOME/.local/bin/$PKG" skill="$CLAUDE_DIR/skills/$PKG/SKILL.md" dep
   # The script must actually run on this Python, not just exist.
-  "$bin" --help 2>/dev/null | grep -q 'init,join,approve,trust,install,sync,daemon,status' || return 1
+  "$bin" --help 2>/dev/null | grep -q 'init,join,approve,trust,install,sync,login,daemon,status' || return 1
   [ -f "$skill" ] && head -1 "$skill" | grep -q '^---$' && grep -q '^name: claude-sync' "$skill" || return 1
   for dep in git age age-keygen; do
     command -v "$dep" >/dev/null 2>&1 || printf '  warn  %s is not on PATH; claude-sync needs it\n' "$dep"

@@ -452,6 +452,37 @@ def _fscrypt_mount():
         return None, None
     return td, mnt
 
+    def test_edit_through_a_login_syncs(self):
+        """A file edited through a login's link is the shared file, and syncs."""
+        self.a.write("CLAUDE.md", "one\n")
+        self.a.cs("login", "add", "x", "--no-login")
+        (self.a.home / ".claude-x" / "CLAUDE.md").write_text("two\n")
+        (self.a.home / ".claude-x" / "rules" / "r.md").write_text("rule\n")
+        (self.a.home / ".claude-x" / "history.jsonl").write_text("own\n")
+        self.sync_both()
+        self.assertEqual(self.b.read("CLAUDE.md"), "two\n")
+        self.assertEqual(self.b.read("rules/r.md"), "rule\n")
+        self.assertFalse(self.b.path("history.jsonl").exists())
+        self.assertTrue((self.a.home / ".claude-x" / "CLAUDE.md").is_symlink())
+
+    def test_login_made_before_join_sees_synced_files(self):
+        """On a new machine, a login made before the first sync links the
+        synced files, which appear through the links once they arrive."""
+        self.a.write("settings.json", '{"model": "m"}')
+        self.a.write("rules/r.md", "rule\n")
+        self.a.cs("sync")
+        c = Machine(self.td.name, "c")
+        shutil.rmtree(c.home / ".claude")
+        c.cs("login", "add", "x", "--no-login")
+        c.cs("join", self.remote, "--name", "c")
+        self.a.cs("approve", "c", "--yes")
+        self.b.cs("trust", "--yes")
+        c.cs("trust", "--yes")
+        c.cs("sync")
+        lx = c.home / ".claude-x"
+        self.assertEqual(json.loads((lx / "settings.json").read_text()), {"model": "m"})
+        self.assertEqual((lx / "rules" / "r.md").read_text(), "rule\n")
+
 
 class FscryptTest(SyncTest):
     """Real fscrypt: directories locked by removing their key from the filesystem.
@@ -566,6 +597,236 @@ class FscryptTest(SyncTest):
         self.assertEqual(self.a.read("CLAUDE.md"), "c\n")
         self.unlock()
         self.td2.cleanup()
+
+    def test_login_folder_encrypted_like_claude_dir(self):
+        self.td2 = tempfile.TemporaryDirectory(dir=self.parent)
+        c = Machine(self.td2.name, "c")
+        shutil.rmtree(c.home / ".claude")
+        self.encrypt(c.home / ".claude")
+        c.write("history.jsonl", "secret\n")
+        c.write(".credentials.json", "{}")
+        c.write("CLAUDE.md", "shared\n")
+        c.cs("login", "migrate", "x")
+        lx = c.home / ".claude-x"
+        self.assertEqual((lx / "history.jsonl").read_text(), "secret\n")
+        self.assertEqual((lx / "CLAUDE.md").read_text(), "shared\n")
+        new = lx / "new-file"
+        new.write_text("written after the move\n")
+        self.lock()
+        self.assertFalse(new.exists())  # encrypted: its name is hidden once locked
+        r = c.cs("login", "add", "y", "--no-login", ok=False)
+        self.assertIn("locked", r.stderr)
+        self.unlock()
+        c.cs("login", "add", "y", "--no-login")
+        self.td2.cleanup()
+
+
+FAKE_CLAUDE = """#!/bin/sh
+echo "dir=$CLAUDE_CONFIG_DIR gh=${GH_CONFIG_DIR:-} bin=$0"
+for x in "$@"; do echo "arg=$x"; done
+"""
+
+
+class LoginTest(unittest.TestCase):
+    """`claude-sync login`: one HOME, no sync set up (logins do not need it)."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.m = Machine(self.td.name, "m")
+        self.h = self.m.home
+        fake = Path(self.td.name) / "fakebin"
+        fake.mkdir()
+        (fake / "claude").write_text(FAKE_CLAUDE)
+        (fake / "claude").chmod(0o755)
+        self.fake = fake / "claude"
+        self.m.env["PATH"] = f"{self.h}/.local/bin:{fake}:" + os.environ["PATH"]
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def login(self, *args, ok=True):
+        return self.m.cs("login", *args, ok=ok)
+
+    def run_launcher(self, name, *args):
+        return subprocess.run([str(self.h / ".local/bin" / f"claude-{name}"), *args],
+                              env=self.m.env, capture_output=True, text=True).stdout.splitlines()
+
+    def guard(self, cmd, env=None):
+        e = {**self.m.env, **(env or {})}
+        return subprocess.run(["bash", "-c", f". ~/.bashrc; {cmd}"], env=e,
+                              capture_output=True, text=True)
+
+    def test_add_on_new_machine(self):
+        shutil.rmtree(self.h / ".claude")
+        r = self.login("add", "a", "--no-login")
+        self.assertIn("claude-a auth login", r.stdout)
+        la = self.h / ".claude-a"
+        self.assertEqual(la.stat().st_mode & 0o777, 0o700)
+        for n in ("settings.json", "CLAUDE.md", "rules", "projects", "plugins", "login-settings"):
+            self.assertEqual(os.readlink(la / n), str(self.h / ".claude" / n), n)
+        self.assertTrue((self.h / ".claude/rules").is_dir())
+        self.assertFalse((self.h / ".claude/settings.json").exists())  # linked ahead of sync
+        self.assertFalse(os.path.lexists(la / ".credentials.json"))
+        self.assertTrue(os.access(self.h / ".local/bin/claude-a", os.X_OK))
+        self.login("add", "b", "--no-login")
+        self.login("add", "b", "--no-login")  # re-running is safe
+        self.assertEqual((self.h / ".bashrc").read_text().count("# claude-sync logins"), 1)
+        self.assertEqual(self.login("list").stdout.count("\n"), 2)
+
+    def test_add_refuses_a_path_in_the_way(self):
+        self.m.write("rules/r.md", "shared\n")
+        la = self.h / ".claude-a"
+        (la / "rules").mkdir(parents=True)
+        r = self.login("add", "a", "--no-login", ok=False)
+        self.assertIn("in the way", r.stderr)
+        self.assertIn("rules", r.stderr)
+        self.assertFalse(os.path.lexists(la / "CLAUDE.md"))
+        self.assertFalse((self.h / ".local/bin/claude-a").exists())
+        self.assertEqual(self.login("list").stdout, "")
+
+    def test_add_refuses_bad_names_and_foreign_launchers(self):
+        for bad in ("sync", "A", "../x", "-x"):
+            self.assertNotEqual(self.login("add", bad, "--no-login", ok=False).returncode, 0, bad)
+        (self.h / ".local/bin").mkdir(parents=True)
+        (self.h / ".local/bin/claude-a").write_text("#!/bin/sh\n")
+        r = self.login("add", "a", "--no-login", ok=False)
+        self.assertIn("not written by claude-sync", r.stderr)
+
+    def test_launcher_flags_env_and_wrapper(self):
+        self.login("add", "a", "--no-login", "--env", "GH_CONFIG_DIR=~/.config/gh-a")
+        out = self.run_launcher("a", "-p", "hi")
+        self.assertEqual(out[0], f"dir={self.h}/.claude-a gh={self.h}/.config/gh-a bin={self.fake}")
+        self.assertEqual(out[1:], ["arg=-p", "arg=hi"])
+        ls = self.h / ".claude/login-settings"
+        (ls / "a.json").write_text("{}")
+        (ls / "a.md").write_text("text\n")
+        self.assertEqual(self.run_launcher("a", "-p", "hi")[1:],
+                         [f"arg=--settings", f"arg={ls}/a.json",
+                          "arg=--append-system-prompt-file", f"arg={ls}/a.md", "arg=-p", "arg=hi"])
+        self.assertEqual(self.run_launcher("a", "plugin", "list")[1:], ["arg=plugin", "arg=list"])
+        self.assertEqual(self.run_launcher("a", "remote-control", "--name", "r")[1:],
+                         ["arg=remote-control", "arg=--settings", f"arg={ls}/a.json",
+                          "arg=--name", "arg=r"])
+        other = Path(self.td.name) / "vscode" / "claude"  # VS Code's claudeProcessWrapper
+        other.parent.mkdir()
+        other.write_text(FAKE_CLAUDE)
+        other.chmod(0o755)
+        out = self.run_launcher("a", str(other), "--x")
+        self.assertTrue(out[0].endswith(f"bin={other}"), out)
+        self.assertEqual(out[-1], "arg=--x")
+
+    def test_guard_refuses_claude_with_no_login(self):
+        self.login("add", "a", "--no-login")
+        r = self.guard("claude -p hi")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("claude-a", r.stderr)
+        self.assertIn("arg=list", self.guard("claude plugin list").stdout)
+        self.assertIn("arg=hi", self.guard("claude -p hi",
+                                           {"CLAUDE_CONFIG_DIR": str(self.h / ".claude-a")}).stdout)
+        self.assertIn("arg=hi", self.guard("claude-a -p hi").stdout)
+        self.login("remove", "a")
+        self.assertIn("arg=hi", self.guard("claude -p hi").stdout)  # no logins, no guard
+
+    def make_single_login(self):
+        self.m.write(".credentials.json", '{"t": 1}')
+        self.m.write("history.jsonl", "h\n")
+        self.m.write("sessions/1.json", "{}")
+        self.m.write("policy-limits.json", "{}")
+        self.m.write("CLAUDE.md", "mine\n")
+        self.m.write("rules/r.md", "r\n")
+        self.m.write("projects/-p/s.jsonl", "{}\n")
+        self.m.write("skills/s/SKILL.md", "s\n")
+        (self.h / ".claude.json").write_text('{"userID": "u"}')
+
+    def test_migrate(self):
+        self.make_single_login()
+        before = sorted(p.name for p in (self.h / ".claude").iterdir())
+        r = self.login("migrate", "a", "--dry-run")
+        self.assertIn(f"would move {self.h}/.claude/.credentials.json", r.stdout)
+        self.assertIn("would link", r.stdout)
+        self.assertEqual(sorted(p.name for p in (self.h / ".claude").iterdir()), before)
+        self.assertFalse((self.h / ".claude-a").exists())
+        self.login("migrate", "a")
+        la, sh = self.h / ".claude-a", self.h / ".claude"
+        for n in (".credentials.json", "history.jsonl", "sessions", "policy-limits.json", ".claude.json"):
+            self.assertTrue((la / n).exists() and not (la / n).is_symlink(), n)
+            self.assertFalse(os.path.lexists(sh / n), n)
+        self.assertFalse((self.h / ".claude.json").exists())
+        for n in ("CLAUDE.md", "rules", "projects", "skills"):
+            self.assertTrue((la / n).is_symlink(), n)
+        self.assertEqual((la / "CLAUDE.md").read_text(), "mine\n")
+        self.assertEqual(json.loads((la / ".claude.json").read_text()), {"userID": "u"})
+        backups = list((self.h / ".local/state/claude-sync/backups").iterdir())
+        self.assertEqual(len(backups), 1)
+        import tarfile
+        with tarfile.open(backups[0]) as t:
+            names = t.getnames()
+        self.assertIn(".claude/.credentials.json", names)
+        self.assertIn(".claude.json", names)
+        self.assertEqual(backups[0].stat().st_mode & 0o777, 0o600)
+        r = self.login("migrate", "b", ok=False)  # ~/.claude is no longer a login
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_migrate_refuses_when_login_folder_has_own_files(self):
+        self.make_single_login()
+        (self.h / ".claude-a").mkdir()
+        (self.h / ".claude-a/history.jsonl").write_text("other\n")
+        r = self.login("migrate", "a", ok=False)
+        self.assertIn("already in the login folder", r.stderr)
+        self.assertTrue((self.h / ".claude/.credentials.json").exists())
+
+    def test_check_links_new_entries_and_reports_others(self):
+        self.m.write("CLAUDE.md", "c\n")
+        self.login("add", "a", "--no-login")
+        la = self.h / ".claude-a"
+        self.m.write("output-styles/o.md", "o\n")
+        self.m.write("newthing/x", "x\n")
+        (la / "CLAUDE.md").unlink()
+        (la / "CLAUDE.md").write_text("c\n")  # replaced by a copy: re-linked
+        self.login("check")
+        self.assertTrue((la / "newthing").is_symlink())
+        self.assertTrue((la / "CLAUDE.md").is_symlink())
+        (la / "CLAUDE.md").unlink()
+        (la / "CLAUDE.md").write_text("different\n")
+        r = self.login("check", ok=False)
+        self.assertIn(f"{la}/CLAUDE.md is a file", r.stdout)
+        self.assertEqual((la / "CLAUDE.md").read_text(), "different\n")  # not touched
+        r = self.login("check", "--dry-run", ok=False)
+        self.assertEqual(r.returncode, 1)
+
+    def test_check_rewrites_plugin_paths(self):
+        self.login("add", "a", "--no-login")
+        la, sh = self.h / ".claude-a", self.h / ".claude"
+        rec = {"version": 2, "plugins": {"p@m": [
+            {"scope": "user", "installPath": f"{la}/plugins/cache/m/p/1.0"}]}}
+        (sh / "plugins/installed_plugins.json").write_text(json.dumps(rec))
+        (sh / "plugins/known_marketplaces.json").write_text(json.dumps(
+            {"m": {"installLocation": f"{la}/plugins/marketplaces/m", "source": {"source": "github"}}}))
+        self.login("check")
+        got = json.loads((sh / "plugins/installed_plugins.json").read_text())
+        self.assertEqual(got["plugins"]["p@m"][0]["installPath"], f"{sh}/plugins/cache/m/p/1.0")
+        got = json.loads((sh / "plugins/known_marketplaces.json").read_text())
+        self.assertEqual(got["m"]["installLocation"], f"{sh}/plugins/marketplaces/m")
+
+    def test_remove(self):
+        self.m.write("CLAUDE.md", "c\n")
+        self.login("add", "a", "--no-login")
+        self.login("add", "b", "--no-login")
+        la = self.h / ".claude-a"
+        (la / ".credentials.json").write_text("{}")
+        (self.h / ".claude/plugins/installed_plugins.json").write_text(json.dumps(
+            {"plugins": {"p@m": [{"installPath": f"{la}/plugins/cache/p"}]}}))
+        r = self.login("remove", "a")  # not confirmed: own files kept
+        self.assertIn("kept", r.stdout)
+        self.assertEqual([p.name for p in la.iterdir()], [".credentials.json"])
+        self.assertFalse((self.h / ".local/bin/claude-a").exists())
+        self.assertEqual((self.h / ".claude/CLAUDE.md").read_text(), "c\n")
+        self.assertIn(f"{self.h}/.claude/plugins/cache/p",
+                      (self.h / ".claude/plugins/installed_plugins.json").read_text())
+        self.assertNotIn("claude-a", (self.h / ".config/claude-sync/logins.sh").read_text())
+        self.login("remove", "b", "--yes")
+        self.assertFalse((self.h / ".claude-b").exists())
+        self.assertEqual(self.login("remove", "b", ok=False).returncode, 1)
 
 
 if __name__ == "__main__":

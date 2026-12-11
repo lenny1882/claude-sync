@@ -53,7 +53,10 @@ LOCAL_MARKETPLACE_SOURCES = {"directory", "file"}
 # machine's own: plans/ (read only by the session that wrote it), bin/ and
 # package state folders (installer output and per-session state), Claude
 # Code's working files, and backups.
-INCLUDE_DIRS = ["rules", "agents", "commands", "output-styles", "reference", "auth-recipes"]
+# login-settings/ holds each login's own settings and text (<name>.json,
+# <name>.md), passed by its launcher; see docs/multi-login.md.
+INCLUDE_DIRS = ["rules", "agents", "commands", "output-styles", "reference", "auth-recipes",
+                "login-settings"]
 
 
 def in_scope(logical):
@@ -1029,6 +1032,11 @@ def cmd_status(a):
         print("locked (fscrypt), not synced until unlocked:", d)
     if st.get("pending_del"):
         print(f"remote deletions waiting for a locked/absent target: {len(st['pending_del'])}")
+    if load_logins():
+        problems = check_logins()
+        print(f"logins: {', '.join(sorted(load_logins()))}  problems: {len(problems)}")
+        for pr in problems:
+            print("login problem:", pr)
     if LOG_FILE.exists():
         print("--- log\n" + "".join(LOG_FILE.read_text().splitlines(True)[-5:]), end="")
 
@@ -1071,6 +1079,565 @@ WantedBy=default.target
     print(f"installed {p}" + ("" if a.enable else " (pass --enable to start it)"))
 
 
+# ------------------------------------------------------------------- logins
+# Several Claude logins on one machine (docs/multi-login.md). ~/.claude holds
+# the shared files and is what claude-sync syncs; nobody signs in there. Each
+# login is ~/.claude-<name>: its own entries (below), plus a link to every
+# other entry of ~/.claude. Claude Code saves through links, so a change made
+# from any login lands in the one shared file.
+SHARED = HOME / ".claude"
+BIN_DIR = HOME / ".local" / "bin"
+LOGINS_FILE = CFG_DIR / "logins.json"
+GUARD_FILE = CFG_DIR / "logins.sh"
+LAUNCHER_MARK = "# Written by claude-sync login add"
+GUARD_LINE = "[ -f ~/.config/claude-sync/logins.sh ] && . ~/.config/claude-sync/logins.sh  # claude-sync logins"
+
+# A login's own top-level entries: never linked, never synced. Its sign-in and
+# account state (.credentials.json, .claude.json, remote/ with the desktop
+# app's helper and token, the account's policy and remote settings), and
+# Claude Code's working files (history, sessions, snapshots, caches, logs).
+OWN_ENTRIES = [".credentials.json", ".claude.json", "remote",
+               "policy-limits.json*", "remote-settings.json*", "statsig",
+               "history.jsonl", "sessions", "session-env", "shell-snapshots",
+               "file-history", "jobs", "paste-cache", "uploads", "cache", "state",
+               "stats-cache.json", "mcp-needs-auth-cache.json", ".last-cleanup",
+               ".last-update-result.json", "telemetry", "downloads", "daemon*", "ide",
+               "bridge-spawn", "child-logs", "backups", "feedback", "debug", ".cc-writes",
+               "todos", "seed-admin", "rm-guard", "ssh"]
+# Made in ~/.claude when missing, so that every login links them from the
+# start: a folder a login made first would stay that login's own. Synced files
+# are linked even when missing (Claude Code creates the target through the
+# link); folders cannot be, so they are made empty.
+SHARED_DIRS = INCLUDE_DIRS + ["projects", "plugins", "skills", "hooks", "plans"]
+_SKIP_LINK = [".cs-*", "*.tmp", "*.tmp.*", ".DS_Store"]
+# `claude <these>` still runs with no login chosen: they write to ~/.claude,
+# where installers and plugins belong.
+GUARD_ALLOWED = ["plugin", "plugins", "install", "update", "upgrade", "doctor",
+                 "--version", "-v", "--help", "-h"]
+# Subcommands that take no session flags. remote-control takes --settings only.
+CLAUDE_SUBCOMMANDS = ["accept-program", "agents", "attach", "auth", "auto-mode", "doctor",
+                      "gateway", "import", "install", "logs", "mcp", "plugin", "plugins",
+                      "purge", "respawn", "rm", "setup-token", "stop", "kill", "ultrareview",
+                      "update", "upgrade"]
+_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+def is_own(name):
+    from fnmatch import fnmatch
+    return any(fnmatch(name, pat) for pat in OWN_ENTRIES)
+
+
+def _skip_link(name):
+    from fnmatch import fnmatch
+    return any(fnmatch(name, pat) for pat in _SKIP_LINK)
+
+
+def login_dir(name):
+    return HOME / f".claude-{name}"
+
+
+def launcher_path(name):
+    return BIN_DIR / f"claude-{name}"
+
+
+def load_logins():
+    if LOGINS_FILE.exists():
+        return json.loads(LOGINS_FILE.read_text())
+    return {}
+
+
+def save_logins(logins):
+    atomic_write(LOGINS_FILE, (json.dumps(logins, indent=2, sort_keys=True) + "\n").encode())
+
+
+def check_name(name):
+    if not _NAME_RE.match(name) or name == "sync":
+        raise Abort(f"bad login name {name!r}: use lower-case letters, digits, - and _ "
+                    "(and not 'sync', which is claude-sync itself)")
+
+
+def shared_names():
+    """Entries of ~/.claude a login links: what is there, plus the synced
+    paths and shared folders, made or linked ahead of their arrival."""
+    names = set(INCLUDE_FILES) | set(SHARED_DIRS)
+    if SHARED.is_dir():
+        names |= {e.name for e in os.scandir(SHARED)}
+    return sorted(n for n in names if not is_own(n) and not _skip_link(n))
+
+
+def _describe(p):
+    if p.is_symlink():
+        return f"a link to {os.readlink(p)}"
+    return "a folder" if p.is_dir() else "a file"
+
+
+def plan_links(ldir):
+    """(to_link, problems) for one login folder. A link already pointing at
+    ~/.claude/<x> is fine; anything else at that path is a problem, except a
+    plain file with the same content as the shared one (Claude Code replaced
+    the link), which is re-linked."""
+    to_link, problems = [], []
+    for n in shared_names():
+        p, target = ldir / n, SHARED / n
+        if p.is_symlink() and os.readlink(p) == str(target):
+            continue
+        if not os.path.lexists(p):
+            to_link.append(n)
+        elif (p.is_file() and not p.is_symlink() and target.is_file()
+              and p.read_bytes() == target.read_bytes()):
+            to_link.append(n)
+        else:
+            problems.append(f"{p} is {_describe(p)}, not a link to {target}")
+    return to_link, problems
+
+
+def make_link(ldir, n):
+    p = ldir / n
+    tmp = ldir / f".cs-link-{n}"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    os.symlink(SHARED / n, tmp)
+    os.replace(tmp, p)  # also replaces a same-content plain file
+
+
+def ensure_shared():
+    if SHARED.is_dir() and dir_locked(SHARED):
+        raise Abort(f"{SHARED} is locked (fscrypt): unlock it first")
+    SHARED.mkdir(mode=0o700, exist_ok=True)
+    for d in SHARED_DIRS:
+        p = SHARED / d
+        if not os.path.lexists(p):
+            p.mkdir()
+
+
+# fscrypt: a login folder gets the same policy (so the same key) as ~/.claude.
+def fscrypt_policy(d):
+    """The fscrypt policy of directory d as bytes, or None if not encrypted."""
+    if sys.platform != "linux":
+        return None
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        buf = bytearray(struct.pack("=Q", 24) + bytes(24))
+        fcntl.ioctl(fd, _GET_POLICY_EX, buf)
+    except OSError as e:
+        if e.errno in _NOT_ENCRYPTED:
+            return None
+        raise
+    finally:
+        os.close(fd)
+    size = struct.unpack("=Q", buf[:8])[0]
+    return bytes(buf[8:8 + size])
+
+
+def set_fscrypt_policy(d, pol):
+    nr = (2 << 30) | (12 << 16) | (ord("f") << 8) | 19  # FS_IOC_SET_ENCRYPTION_POLICY
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.ioctl(fd, nr, pol)
+    finally:
+        os.close(fd)
+
+
+def make_login_dir(ldir):
+    """Make ~/.claude-<name> (mode 700), encrypted like ~/.claude if it is.
+    Refuses while either is locked."""
+    if dir_locked(SHARED):
+        raise Abort(f"{SHARED} is locked (fscrypt): unlock it first")
+    pol = fscrypt_policy(SHARED)
+    if ldir.exists():
+        if dir_locked(ldir):
+            raise Abort(f"{ldir} is locked (fscrypt): unlock it first")
+        if pol and fscrypt_policy(ldir) != pol:
+            if any(os.scandir(ldir)):
+                raise Abort(f"{SHARED} is encrypted and {ldir} is not, and {ldir} is not "
+                            "empty: move its contents out, then run this again")
+            set_fscrypt_policy(ldir, pol)
+        os.chmod(ldir, 0o700)
+        return
+    ldir.mkdir(mode=0o700)
+    if pol:
+        set_fscrypt_policy(ldir, pol)
+
+
+def protection_problem(ldir):
+    pol = fscrypt_policy(SHARED) if SHARED.is_dir() and not dir_locked(SHARED) else None
+    if pol and fscrypt_policy(ldir) != pol:
+        return f"{ldir} is less protected than {SHARED}: it is not encrypted with the same fscrypt key"
+    return None
+
+
+def write_launcher(name, env):
+    """~/.local/bin/claude-<name>: runs Claude Code as this login. Given a path
+    to a claude binary first (VS Code's claudeProcessWrapper), runs that."""
+    ldir, ls = login_dir(name), SHARED / "login-settings"
+    exports = "".join(f"export {k}={shlex_quote(v)}\n" for k, v in sorted(env.items()))
+    subs = " | ".join(CLAUDE_SUBCOMMANDS)
+    text = f"""#!/bin/sh
+{LAUNCHER_MARK} {name}: Claude Code as login '{name}'.
+# Change it with `claude-sync login add {name} --env KEY=VALUE`; edits are overwritten.
+export CLAUDE_CONFIG_DIR={shlex_quote(str(ldir))}
+{exports}bin=claude
+case "${{1:-}}" in
+  */claude|*/claude.exe) [ -x "$1" ] && {{ bin=$1; shift; }} ;;
+esac
+settings={shlex_quote(str(ls / (name + '.json')))}
+prompt={shlex_quote(str(ls / (name + '.md')))}
+case "${{1:-}}" in
+  remote-control)
+    shift
+    if [ -f "$settings" ]; then set -- --settings "$settings" "$@"; fi
+    set -- remote-control "$@" ;;
+  {subs}) ;;
+  *)
+    if [ -f "$prompt" ]; then set -- --append-system-prompt-file "$prompt" "$@"; fi
+    if [ -f "$settings" ]; then set -- --settings "$settings" "$@"; fi ;;
+esac
+exec "$bin" "$@"
+"""
+    p = launcher_path(name)
+    if not (p.exists() and p.read_text() == text):
+        atomic_write(p, text.encode(), mode=0o755)
+        return True
+    return False
+
+
+def shlex_quote(s):
+    import shlex
+    return shlex.quote(s)
+
+
+def write_guard(logins):
+    """~/.config/claude-sync/logins.sh: a `claude` function refusing to start a
+    session with no login chosen, sourced from the shell profile."""
+    if logins:
+        names = " ".join(f"claude-{n}" for n in sorted(logins))
+        allowed = "|".join(GUARD_ALLOWED)
+        text = f"""# Written by claude-sync. `claude` with no login chosen would use ~/.claude,
+# the shared folder, as a login of its own: refuse, and name the launchers.
+claude() {{
+  if [ -z "${{CLAUDE_CONFIG_DIR:-}}" ]; then
+    case "${{1:-}}" in
+      {allowed}) ;;
+      *) echo "claude: no login chosen; start one of: {names}" >&2; return 1 ;;
+    esac
+  fi
+  command claude "$@"
+}}
+"""
+    else:
+        text = "# Written by claude-sync: no logins, so no `claude` guard.\n"
+    if not (GUARD_FILE.exists() and GUARD_FILE.read_text() == text):
+        atomic_write(GUARD_FILE, text.encode(), mode=0o644)
+    profiles = [HOME / f for f in (".bashrc", ".zshrc") if (HOME / f).exists()] or [HOME / ".bashrc"]
+    for prof in profiles:
+        cur = prof.read_text() if prof.exists() else ""
+        if GUARD_LINE not in cur:
+            with open(prof, "a") as f:
+                f.write(("\n" if cur and not cur.endswith("\n") else "") + GUARD_LINE + "\n")
+            print(f"added a line to {prof} that loads the `claude` guard")
+
+
+def fix_plugin_paths(dry=False):
+    """Rewrite plugin paths recorded through a login (~/.claude-<name>/plugins/)
+    to the shared ~/.claude/plugins/. Returns the files changed."""
+    prefixes = [str(login_dir(n) / "plugins") + "/" for n in load_logins()]
+    to = str(SHARED / "plugins") + "/"
+    changed = []
+
+    def fix(o):
+        if isinstance(o, dict):
+            return {k: fix(v) for k, v in o.items()}
+        if isinstance(o, list):
+            return [fix(v) for v in o]
+        if isinstance(o, str):
+            for pre in prefixes:
+                if o.startswith(pre):
+                    return to + o[len(pre):]
+        return o
+
+    for f in ("installed_plugins.json", "known_marketplaces.json"):
+        p = SHARED / "plugins" / f
+        if not prefixes or not p.is_file() or p.is_symlink():
+            continue
+        try:
+            obj = json.loads(p.read_text())
+        except (ValueError, OSError):
+            continue
+        new = fix(obj)
+        if new != obj:
+            changed.append(p)
+            if not dry:
+                atomic_write(p, (json.dumps(new, indent=2) + "\n").encode(), mode=0o600)
+    return changed
+
+
+def claude_running(cdir):
+    """PIDs of Claude Code processes using config folder cdir (Linux: from
+    each process's command line and environment)."""
+    pids = []
+    if sys.platform != "linux":
+        r = subprocess.run(["pgrep", "-x", "claude"], capture_output=True, text=True)
+        return [int(x) for x in r.stdout.split()]
+    me = os.getpid()
+    for e in os.scandir("/proc"):
+        if not e.name.isdigit() or int(e.name) == me:
+            continue
+        try:
+            argv = Path(f"/proc/{e.name}/cmdline").read_bytes().split(b"\0")
+            if not argv or not (os.path.basename(argv[0]) == b"claude"
+                                or any(b"claude-code" in a and a.endswith(b".js") for a in argv[1:3])):
+                continue
+            env = dict(kv.split(b"=", 1) for kv in
+                       Path(f"/proc/{e.name}/environ").read_bytes().split(b"\0") if b"=" in kv)
+        except OSError:
+            continue
+        home = env.get(b"HOME", b"").decode(errors="replace")
+        d = env.get(b"CLAUDE_CONFIG_DIR", b"").decode(errors="replace") or (home and home + "/.claude")
+        if d and os.path.realpath(os.path.expanduser(d)) == os.path.realpath(cdir):
+            pids.append(int(e.name))
+    return pids
+
+
+def _service(action):
+    """Stop or start the claude-sync service. Returns True if it was running."""
+    if sys.platform == "darwin":
+        p = HOME / "Library/LaunchAgents/com.claude-sync.plist"
+        if not p.exists():
+            return False
+        r = subprocess.run(["launchctl", "list", "com.claude-sync"], capture_output=True)
+        running = r.returncode == 0
+        if action == "stop" and running or action == "start":
+            subprocess.run(["launchctl", "unload" if action == "stop" else "load", str(p)],
+                           capture_output=True)
+        return running
+    if not shutil.which("systemctl"):
+        return False
+    r = subprocess.run(["systemctl", "--user", "is-active", "--quiet", "claude-sync.service"],
+                       capture_output=True)
+    running = r.returncode == 0
+    if action == "stop" and running or action == "start":
+        subprocess.run(["systemctl", "--user", action, "claude-sync.service"], capture_output=True)
+    return running
+
+
+def link_login(name, dry=False):
+    """Link ~/.claude's shared entries into one login. Returns problems."""
+    ldir = login_dir(name)
+    to_link, problems = plan_links(ldir)
+    for n in to_link:
+        print(f"{'would link' if dry else 'linked'} {ldir / n} -> {SHARED / n}")
+        if not dry:
+            make_link(ldir, n)
+    return problems
+
+
+def check_logins(dry=False):
+    """`login check`: links, launchers, guard, plugin paths, protection.
+    Returns the problems found (not fixed)."""
+    logins = load_logins()
+    problems = []
+    if not logins:
+        return problems
+    if dir_locked(SHARED):
+        return [f"{SHARED} is locked (fscrypt): logins not checked"]
+    if not dry:
+        ensure_shared()
+    for name, info in sorted(logins.items()):
+        ldir = login_dir(name)
+        if not ldir.is_dir():
+            problems.append(f"login {name}: {ldir} is missing (`claude-sync login remove {name}` forgets it)")
+            continue
+        if dir_locked(ldir):
+            problems.append(f"login {name}: {ldir} is locked (fscrypt)")
+            continue
+        problems += link_login(name, dry=dry)
+        prot = protection_problem(ldir)
+        if prot:
+            problems.append(prot)
+        if not dry and write_launcher(name, info.get("env", {})):
+            print(f"wrote {launcher_path(name)}")
+    if not dry:
+        write_guard(logins)
+    for p in fix_plugin_paths(dry=dry):
+        print(f"{'would rewrite' if dry else 'rewrote'} plugin paths through a login in {p}")
+    return problems
+
+
+def parse_env(pairs):
+    env = {}
+    for kv in pairs or []:
+        k, sep, v = kv.partition("=")
+        if not sep or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k):
+            raise Abort(f"--env takes KEY=VALUE, not {kv!r}")
+        if k == "CLAUDE_CONFIG_DIR":
+            raise Abort("--env CLAUDE_CONFIG_DIR: the launcher sets that itself")
+        env[k] = os.path.expanduser(v)
+    return env
+
+
+def _check_launcher_free(name):
+    p = launcher_path(name)
+    if p.exists() and LAUNCHER_MARK not in p.read_text(errors="replace"):
+        raise Abort(f"{p} exists and was not written by claude-sync: move it, then run this again")
+
+
+def _finish_login(name, a):
+    problems = check_logins()
+    for pr in problems:
+        print("problem:", pr)
+    if str(BIN_DIR) not in os.environ.get("PATH", "").split(os.pathsep):
+        print(f"note: {BIN_DIR} is not on PATH; add it so `claude-{name}` is found")
+    signed_in = (login_dir(name) / ".credentials.json").exists()
+    cmd = f"claude-{name} auth login"
+    if signed_in:
+        pass
+    elif a.no_login or not sys.stdin.isatty():
+        print(f"sign in with: {cmd}")
+    else:
+        print(f"signing in: {cmd}")
+        subprocess.run([str(launcher_path(name)), "auth", "login"])
+    print(f"login {name} ready: start it with claude-{name}")
+    if problems:
+        raise Abort(f"{len(problems)} problem(s) above; nothing was changed at those paths")
+
+
+def cmd_login_add(a):
+    check_name(a.name)
+    env = parse_env(a.env)
+    _check_launcher_free(a.name)
+    ldir = login_dir(a.name)
+    ensure_shared()
+    make_login_dir(ldir)
+    _, problems = plan_links(ldir)
+    if problems:
+        raise Abort("refusing, these paths are in the way:\n  " + "\n  ".join(problems))
+    logins = load_logins()
+    info = logins.get(a.name, {})
+    info["env"] = {**info.get("env", {}), **env}
+    logins[a.name] = info
+    save_logins(logins)
+    if (SHARED / ".credentials.json").exists() or (HOME / ".claude.json").exists():
+        print(f"note: {SHARED} is still signed in as a login of its own; "
+              "`claude-sync login migrate <name>` moves that login to ~/.claude-<name>")
+    _finish_login(a.name, a)
+
+
+def cmd_login_migrate(a):
+    check_name(a.name)
+    _check_launcher_free(a.name)
+    ldir = login_dir(a.name)
+    if not SHARED.is_dir():
+        raise Abort(f"{SHARED} does not exist: nothing to migrate (use `login add`)")
+    if dir_locked(SHARED):
+        raise Abort(f"{SHARED} is locked (fscrypt): unlock it first")
+    locked = []
+    for _ in _walk(SHARED, locked):
+        pass
+    if locked:
+        raise Abort("locked (fscrypt) folders inside ~/.claude, unlock them first:\n  " + "\n  ".join(locked))
+    running = claude_running(SHARED)
+    if running:
+        raise Abort(f"Claude Code is running with {SHARED} (pid {', '.join(map(str, running))}): quit it first")
+    moves = [(SHARED / n, ldir / n) for n in sorted(os.listdir(SHARED)) if is_own(n)]
+    if (HOME / ".claude.json").exists():
+        moves.append((HOME / ".claude.json", ldir / ".claude.json"))
+    if not moves:
+        raise Abort(f"{SHARED} holds no login of its own (no sign-in, history or sessions) "
+                    "and there is no ~/.claude.json: nothing to migrate; use `login add`")
+    clash = [str(dst) for _, dst in moves if os.path.lexists(dst)]
+    if ldir.exists():
+        _, problems = plan_links(ldir)
+        clash += problems
+    if clash:
+        raise Abort("refusing, already in the login folder:\n  " + "\n  ".join(clash))
+    if a.dry_run:
+        for src, dst in moves:
+            print(f"would move {src} -> {dst}")
+        print(f"would back up {SHARED} and {HOME / '.claude.json'} first")
+        for n in plan_links(ldir)[0] if ldir.exists() else shared_names():
+            print(f"would link {ldir / n} -> {SHARED / n}")
+        return
+    was_running = _service("stop")
+    try:
+        backup = STATE_DIR / "backups" / f"migrate-{a.name}-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz"
+        backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        import tarfile
+        fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f, tarfile.open(fileobj=f, mode="w:gz") as tar:
+            tar.add(SHARED, arcname=".claude")
+            if (HOME / ".claude.json").exists():
+                tar.add(HOME / ".claude.json", arcname=".claude.json")
+        print(f"backed up to {backup}")
+        ensure_shared()
+        make_login_dir(ldir)
+        for src, dst in moves:
+            shutil.move(str(src), str(dst))  # a copy when fscrypt policies differ
+            print(f"moved {src} -> {dst}")
+        logins = load_logins()
+        logins.setdefault(a.name, {"env": {}})
+        save_logins(logins)
+    finally:
+        if was_running:
+            _service("start")
+    a.no_login = True
+    _finish_login(a.name, a)
+
+
+def cmd_login_check(a):
+    problems = check_logins(dry=a.dry_run)
+    if not load_logins():
+        print("no logins: `claude-sync login add <name>` makes one")
+    for pr in problems:
+        print("problem:", pr)
+    if problems:
+        raise Abort(f"{len(problems)} problem(s)")
+
+
+def cmd_login_list(a):
+    for name, info in sorted(load_logins().items()):
+        env = " ".join(f"{k}={v}" for k, v in sorted(info.get("env", {}).items()))
+        print(f"{name}\t{login_dir(name)}\tclaude-{name}" + (f"\t{env}" if env else ""))
+
+
+def cmd_login_remove(a):
+    logins = load_logins()
+    if a.name not in logins:
+        raise Abort(f"no login {a.name!r} (see `claude-sync login list`)")
+    ldir = login_dir(a.name)
+    running = claude_running(ldir) if ldir.exists() else []
+    if running:
+        raise Abort(f"Claude Code is running as login {a.name} (pid {', '.join(map(str, running))}): quit it first")
+    for pr in check_logins():
+        print("problem:", pr)
+    p = launcher_path(a.name)
+    if p.exists() and LAUNCHER_MARK in p.read_text(errors="replace"):
+        p.unlink()
+        print(f"removed {p}")
+    own = []
+    if ldir.is_dir():
+        for e in os.scandir(ldir):
+            q = Path(e.path)
+            if q.is_symlink() and os.readlink(q).startswith(str(SHARED) + "/"):
+                q.unlink()
+            else:
+                own.append(q)
+        if own:
+            ok = a.yes or (sys.stdin.isatty() and input(
+                f"delete login {a.name}'s own files ({len(own)} entries in {ldir}: its sign-in, "
+                "history, sessions)? [y/N] ").strip().lower() == "y")
+            if ok:
+                shutil.rmtree(ldir)
+                print(f"removed {ldir}")
+            else:
+                print(f"kept {ldir} with the login's own files; links removed")
+        else:
+            ldir.rmdir()
+            print(f"removed {ldir}")
+    del logins[a.name]
+    save_logins(logins)
+    write_guard(logins)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="claude-sync")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1095,6 +1662,26 @@ def main():
     p.add_argument("--dry-run", action="store_true",
                    help="list what this cycle would pull and push, and change nothing")
     p.set_defaults(fn=lambda a: (dry_run if a.dry_run else sync)(allow_mass_delete=a.allow_mass_delete))
+    p = sub.add_parser("login", help="several Claude logins sharing ~/.claude (docs/multi-login.md)")
+    lsub = p.add_subparsers(dest="login_cmd", required=True)
+    q = lsub.add_parser("add", help="make login ~/.claude-NAME and its launcher claude-NAME")
+    q.add_argument("name")
+    q.add_argument("--env", action="append", metavar="KEY=VALUE",
+                   help="exported by the launcher; repeat for more")
+    q.add_argument("--no-login", action="store_true", help="print the sign-in command instead of running it")
+    q.set_defaults(fn=cmd_login_add)
+    q = lsub.add_parser("migrate", help="move the login in ~/.claude today to ~/.claude-NAME")
+    q.add_argument("name")
+    q.add_argument("--dry-run", action="store_true", help="list each move and link, and do none")
+    q.set_defaults(fn=cmd_login_migrate)
+    q = lsub.add_parser("check", help="check and repair every login's links and plugin paths")
+    q.add_argument("--dry-run", action="store_true", help="report only")
+    q.set_defaults(fn=cmd_login_check)
+    lsub.add_parser("list").set_defaults(fn=cmd_login_list)
+    q = lsub.add_parser("remove", help="remove a login's launcher, links and (if confirmed) own files")
+    q.add_argument("name")
+    q.add_argument("--yes", action="store_true", help="also delete the login's own files")
+    q.set_defaults(fn=cmd_login_remove)
     for n, f in (("daemon", cmd_daemon), ("status", cmd_status)):
         sub.add_parser(n).set_defaults(fn=f)
     a = ap.parse_args()
