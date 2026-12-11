@@ -146,10 +146,16 @@ Item 2 of claude-skills' `repo-remote-control-server/BACKLOG.md` (servers under 
 - If Claude replaces the link when it edits the file, `login check` puts the link back and says so; the edit is then in the login's plain file, and is copied to the shared one before re-linking when the shared one has not changed since. Only if that keeps happening does a login's `CLAUDE.md` become the import line `@<home>/.claude/CLAUDE.md`, under which an edit stays in that login and does not sync.
 - To confirm: the two `CLAUDE.md` edit checks in `test/multi-login-check.sh`.
 
+### `projects/` is shared whole, on each machine
+- Every login links all of `projects/`, not just each project's `memory/`. This is sharing between logins on one machine; it does not change what syncs between machines (memory syncs, transcripts and session data do not).
+- `/resume` in any login lists every login's sessions on that machine, and a resumed session carries on under the login it is resumed in: a conversation can move to another account when one hits its usage limit.
+- claude-sync keeps finding a project's memory through its transcripts, which are all in `~/.claude/projects`.
+- Not chosen: linking each project's `memory/` folder. Claude Code makes project folders as sessions start, so the links would need adding as they appear, and claude-sync would fall back to matching memory by folder name.
+
 ## Open questions
 - **Settings:** the `/config` check confirms the link holds; whether `env` from `--settings` merges with the shared `env` or replaces it.
 - **`CLAUDE.md`:** the edit checks confirm Claude keeps the link when it edits the file.
-- **Shared transcripts:** is `/resume` listing every login's sessions acceptable, or should only `memory/` folders be shared?
+- **Remote Control `--continue`:** with `projects/` shared, check that a login's `claude remote-control --continue` cannot reattach to a session another account started (the record is `bridge-pointer.json` in the project folder).
 - **`plugins/`:** shared, so a plugin installed in one login is installed in all; its records hold paths under `~/.claude`. Check Claude Code is happy reading them through a link from another folder.
 - **Starting Claude without a login chosen** (the desktop app, an IDE extension, a plain `claude`): it uses `~/.claude` itself as a login and would sign in there, putting credentials and working files in the shared folder. claude-sync does not sync them, but they are out of place. Either give each launcher a login, or make that fail visibly.
 - **fscrypt:** if `~/.claude` or folders in it are fscrypt-encrypted, a login's own entries moved out by `migrate` must not become plaintext copies. A move between folders with different policies falls back to a copy, so login folders need the same protection, and `migrate` refuses while any of them is locked.
