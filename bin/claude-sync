@@ -23,9 +23,177 @@ STATE_FILE = STATE_DIR / "state.json"
 LOG_FILE = STATE_DIR / "log"
 BRANCH = "data"
 
-INCLUDE_FILES = ["CLAUDE.md", "settings.json", "keybindings.json",
-                 "plugins/installed_plugins.json", "plugins/known_marketplaces.json"]
-INCLUDE_DIRS = ["rules", "skills", "agents", "commands", "hooks"]
+# plugins/installed_plugins.json and plugins/known_marketplaces.json are not
+# synced: Claude Code writes them about its own plugins/cache/ and
+# plugins/marketplaces/ folders, which do not sync, and rewrites them on every
+# marketplace refresh. enabledPlugins and extraKnownMarketplaces in
+# settings.json are what make another machine install the same plugins.
+# Entries for a marketplace read from a path on this machine (a mod or plugin
+# installed from the tools directory) stay on each machine, as hooks and
+# skills do: the path is only right here, and each machine installs its own.
+# Entries for GitHub, git and URL marketplaces sync.
+INCLUDE_FILES = ["CLAUDE.md", "settings.json", "keybindings.json"]
+
+# Keys of settings.json that stay on each machine. Installers write them
+# (hooks, statusLine, sandbox.excludedCommands, and maestro-drive's setup
+# wizard for allowedDomains) or they hold a path or address that is only right
+# on this machine (allowWrite). Everything else in settings.json syncs.
+LOCAL_ONLY_SETTINGS = [("hooks",), ("statusLine",),
+                       ("sandbox", "network", "allowedDomains"),
+                       ("sandbox", "filesystem", "allowWrite"),
+                       ("sandbox", "excludedCommands")]
+PLUGIN_SETTINGS = ["extraKnownMarketplaces", "enabledPlugins"]
+LOCAL_MARKETPLACE_SOURCES = {"directory", "file"}
+# skills/ and hooks/ are not synced: everything in them is put there by a
+# package's install.sh (or, for skills/synced/, by Claude Code itself), and a
+# copied file arrives without the rest of its install and at another
+# machine's version. Each machine installs its own packages.
+# output-styles/, reference/ and auth-recipes/ are written by hand and read by
+# CLAUDE.md or settings.json (outputStyle) on every machine. Not synced, each
+# machine's own: plans/ (read only by the session that wrote it), bin/ and
+# package state folders (installer output and per-session state), Claude
+# Code's working files, and backups.
+INCLUDE_DIRS = ["rules", "agents", "commands", "output-styles", "reference", "auth-recipes"]
+
+
+def in_scope(logical):
+    """Whether this version syncs `logical`. The store can hold paths an older
+    version synced (skills/, hooks/); those are left alone, not applied or deleted."""
+    if logical in INCLUDE_FILES:
+        return True
+    parts = logical.split("/")
+    if parts[0] == "projects":
+        return len(parts) > 3 and parts[2] == "memory"
+    return len(parts) > 1 and parts[0] in INCLUDE_DIRS
+
+
+def _strip_local(obj):
+    """settings.json without its machine-local keys; empty objects left behind
+    by the removal are dropped too."""
+    for keys in LOCAL_ONLY_SETTINGS:
+        chain = [obj]
+        for k in keys[:-1]:
+            nxt = chain[-1].get(k) if isinstance(chain[-1], dict) else None
+            if not isinstance(nxt, dict):
+                break
+            chain.append(nxt)
+        else:
+            chain[-1].pop(keys[-1], None)
+            for parent, k in zip(reversed(chain[:-1]), reversed(keys[:-1])):
+                if parent.get(k) == {}:
+                    parent.pop(k)
+    return obj
+
+
+def _local_marketplaces(obj, claude_dir=None):
+    """Names of marketplaces read from a path on this machine (source
+    `directory` or `file`): mods and plugins installed from a local folder,
+    such as the tools directory. Taken from extraKnownMarketplaces in `obj` and,
+    given claude_dir, from plugins/known_marketplaces.json, which holds the
+    marketplaces added with /plugin marketplace add."""
+    def scan(mkts):
+        if not isinstance(mkts, dict):
+            return set()
+        return {name for name, m in mkts.items() if isinstance(m, dict)
+                and isinstance(m.get("source"), dict)
+                and m["source"].get("source") in LOCAL_MARKETPLACE_SOURCES}
+    names = scan(obj.get("extraKnownMarketplaces"))
+    if claude_dir is not None:
+        try:
+            names |= scan(json.loads((claude_dir / "plugins" / "known_marketplaces.json").read_bytes()))
+        except (OSError, ValueError):
+            pass
+    return names
+
+
+def _is_local_plugin_entry(key, name, local):
+    """Whether entry `name` of settings key `key` belongs to a local marketplace."""
+    if key == "extraKnownMarketplaces":
+        return name in local
+    return "@" in name and name.rsplit("@", 1)[1] in local
+
+
+def _split_local_plugins(obj, local):
+    """Remove from `obj` the extraKnownMarketplaces and enabledPlugins entries
+    of the marketplaces in `local`, dropping a key left empty. Returns the
+    removed entries as {key: {name: value}}."""
+    removed = {}
+    for key in PLUGIN_SETTINGS:
+        entries = obj.get(key)
+        if not isinstance(entries, dict):
+            continue
+        for name in [n for n in entries if _is_local_plugin_entry(key, n, local)]:
+            removed.setdefault(key, {})[name] = entries.pop(name)
+        if not entries and key in removed:
+            obj.pop(key)
+    return removed
+
+
+def _dump_json(obj):
+    return (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def export_bytes(logical, path):
+    """What gets synced for a local file. For settings.json: the file without
+    its machine-local keys and local-marketplace plugin entries. None if
+    settings.json is not valid JSON (skipped until it is, rather than pushed
+    whole)."""
+    data = path.read_bytes()
+    if logical != "settings.json":
+        return data
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    _split_local_plugins(obj, _local_marketplaces(obj, path.parent))
+    return _dump_json(_strip_local(obj))
+
+
+def import_bytes(logical, path, incoming):
+    """What gets written locally for synced bytes. For settings.json: the
+    incoming keys, with this machine's local-only keys and local-marketplace
+    plugin entries kept from the current file (and any that an older version
+    pushed dropped)."""
+    if logical != "settings.json":
+        return incoming
+    try:
+        obj = _strip_local(json.loads(incoming))
+    except ValueError:
+        return incoming
+    try:
+        cur = json.loads(path.read_bytes()) if path.exists() else {}
+    except ValueError:
+        cur = {}
+    if not isinstance(cur, dict):
+        cur = {}
+    local = _local_marketplaces(obj) | _local_marketplaces(cur, path.parent)
+    _split_local_plugins(obj, local)
+    for key, entries in _split_local_plugins(dict(cur), local).items():
+        if not isinstance(obj.get(key), dict):
+            obj[key] = {}
+        obj[key].update(entries)
+    for keys in LOCAL_ONLY_SETTINGS:
+        src = cur
+        for k in keys:
+            src = src.get(k) if isinstance(src, dict) else None
+        if src is None:
+            continue
+        dst = obj
+        for k in keys[:-1]:
+            if not isinstance(dst.get(k), dict):
+                dst[k] = {}
+            dst = dst[k]
+        dst[keys[-1]] = src
+    return _dump_json(obj)
+
+
+def local_sha(logical, path):
+    data = export_bytes(logical, path)
+    return None if data is None else sha(data)
+
+
 # Refuse to push a cycle that deletes at least this many synced files when that is
 # more than half of them (override: `sync --allow-mass-delete`).
 MASS_DELETE_MIN = 3
@@ -203,6 +371,50 @@ def normalize_remote(url):
     return re.sub(r"[^A-Za-z0-9._-]", "_", url)
 
 
+# Claude Code names a project's folder after its path with "/" and other
+# characters such as "_" and "." all turned into "-", so the name cannot be
+# turned back into a path by itself. Each "-" is tried as each of those, and a
+# reading is kept only while what it has built is a directory on this disk.
+_DECODE_JOINERS = "/-_. "
+
+
+def decode_project_dir(name):
+    """The existing directory a ~/.claude/projects folder name stands for, or
+    None if there is none or more than one reading exists."""
+    parts = name.split("-")
+    if len(parts) < 2 or parts[0] != "":
+        return None
+    found = []
+    listing = {}
+
+    def names(d):
+        if d not in listing:
+            try:
+                listing[d] = os.listdir(d)
+            except OSError:
+                listing[d] = []
+        return listing[d]
+
+    def rec(i, base, comp):
+        if len(found) > 1:
+            return
+        if not any(n.startswith(comp) for n in names(base)):
+            return
+        if i == len(parts):
+            if comp and os.path.isdir(os.path.join(base, comp)):
+                found.append(os.path.join(base, comp))
+            return
+        for j in _DECODE_JOINERS:
+            if j == "/":
+                if comp and os.path.isdir(os.path.join(base, comp)):
+                    rec(i + 1, os.path.join(base, comp), parts[i])
+            else:
+                rec(i + 1, base, comp + j + parts[i])
+
+    rec(2, "/", parts[1])
+    return Path(found[0]) if len(found) == 1 else None
+
+
 def project_id(pdir):
     """Stable id for a ~/.claude/projects/<encoded-path> dir, independent of
     where the project is checked out: git remote of the session cwd, else
@@ -224,6 +436,9 @@ def project_id(pdir):
             pass
         if cwd:
             break
+    if not cwd:  # no transcript left: find the clone from the folder name
+        found = decode_project_dir(pdir.name)
+        cwd = str(found) if found else None
     if cwd:
         pid = "dir-" + re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(cwd.rstrip("/")))
         if os.path.isdir(cwd):
@@ -313,6 +528,21 @@ def merge(cfg, logical, base, ours, theirs, our_mtime, their_mtime, path):
             return r.returncode, r.stdout
 
     is_json = logical.endswith(".json")
+    newer_theirs = their_mtime > our_mtime
+    if is_json:  # key by key, so changes to different settings on two machines both survive
+        try:
+            o, t, b = json.loads(ours), json.loads(theirs), json.loads(base) if base else {}
+        except ValueError:
+            o = None
+        if isinstance(o, dict) and isinstance(t, dict) and isinstance(b, dict):
+            conflicts = []
+            merged = _merge_obj(b, o, t, newer_theirs, conflicts, "")
+            if conflicts:
+                loser = ours if newer_theirs else theirs
+                atomic_write(path.with_name(path.name + f".conflict-{cfg['machine']}"), loser)
+                log(f"conflict in {logical} ({', '.join(conflicts)}): kept the newer side's "
+                    f"value, other file saved as .conflict-{cfg['machine']}", notify=True)
+            return _dump_json(merged)
     try:
         ours.decode(), theirs.decode()
         text = True
@@ -326,12 +556,38 @@ def merge(cfg, logical, base, ours, theirs, our_mtime, their_mtime, path):
             _, out = run("--union")
             log(f"conflict in {logical}: kept both sides (union merge)", notify=True)
             return out
-    newer_theirs = their_mtime > our_mtime
     loser = ours if newer_theirs else theirs
     atomic_write(path.with_name(path.name + f".conflict-{cfg['machine']}"), loser)
     log(f"conflict in {logical}: kept the newer side, other saved as .conflict-{cfg['machine']}",
         notify=True)
     return theirs if newer_theirs else ours
+
+
+_MISSING = object()
+
+
+def _merge_obj(base, ours, theirs, prefer_theirs, conflicts, at):
+    """Three-way merge of two JSON objects. A key changed on one side only takes
+    that side's value (a removal included); changed differently on both, nested
+    objects merge in turn and anything else takes the preferred side's value."""
+    out = {}
+    for k in list(ours) + [k for k in theirs if k not in ours]:
+        b, o, t = base.get(k, _MISSING), ours.get(k, _MISSING), theirs.get(k, _MISSING)
+        if o == t:
+            v = o
+        elif o == b:
+            v = t
+        elif t == b:
+            v = o
+        elif isinstance(o, dict) and isinstance(t, dict):
+            v = _merge_obj(b if isinstance(b, dict) else {}, o, t, prefer_theirs, conflicts,
+                           f"{at}{k}.")
+        else:
+            conflicts.append(at + k)
+            v = t if prefer_theirs else o
+        if v is not _MISSING:
+            out[k] = v
+    return out
 
 
 def _valid_json(b):
@@ -402,7 +658,21 @@ def sync(cfg=None, allow_mass_delete=False):
         raise Abort("push kept losing races; try again")
 
 
-def apply_remote(cfg, st, head):
+def forget_out_of_scope(st):
+    """Stop tracking paths this version no longer syncs. Tracked, they would
+    look deleted locally and be deleted from the store, and then from every
+    machine still running a version that syncs them."""
+    st["files"] = {k: v for k, v in st["files"].items() if in_scope(k)}
+    st["names"] = {k: v for k, v in st["names"].items() if in_scope(v)}
+    st["pending_del"] = {k: v for k, v in st.get("pending_del", {}).items() if in_scope(v[0])}
+
+
+def apply_remote(cfg, st, head, dry=None):
+    """With `dry` (a list), record each change to the live tree in it instead of
+    making it. `st` is still updated, so pass a copy."""
+    def note(kind, logical, path, size=None):
+        dry.append(("pull", kind, logical, path, size))
+    forget_out_of_scope(st)
     base = st["base"]
     pmap = project_map(Path(cfg["claude_dir"]))
     if base:
@@ -426,8 +696,11 @@ def apply_remote(cfg, st, head):
         if path is None or path_locked(path):
             continue
         del pending[name]
-        if path.exists() and sha(path.read_bytes()) == rec:
-            path.unlink()
+        if path.exists() and local_sha(logical, path) == rec:
+            if dry is not None:
+                note("delete", logical, path)
+            else:
+                path.unlink()
     for status, rel in changes:
         name = Path(rel).stem
         if status.startswith("D"):
@@ -438,42 +711,61 @@ def apply_remote(cfg, st, head):
             rec = st["files"].pop(logical)
             if path is None or path_locked(path):  # apply once reachable
                 pending[name] = [logical, rec]
+                if dry is not None:
+                    note("held", logical, path)
             elif path.exists():
-                if sha(path.read_bytes()) == rec:
-                    path.unlink()
+                if local_sha(logical, path) == rec:
+                    if dry is not None:
+                        note("delete", logical, path)
+                    else:
+                        path.unlink()
                 # else: locally modified -> stays, re-pushed as new
             continue
         pending.pop(name, None)
         hdr, theirs = split_blob(dec(blob_path(name).read_bytes()))
         logical = hdr["path"]
+        if not in_scope(logical):  # pushed by an older version (skills/, hooks/)
+            continue
         path = target_path(cfg, logical, pmap)
         if path is None or path_locked(path):
             # project not on this machine (yet) or fscrypt-locked: retry later
             st["skipped"].append(name)
+            if dry is not None:
+                note("held", logical, path, len(theirs))
             continue
         st["names"][name] = logical
-        cur = sha(path.read_bytes()) if path.exists() else None
+        cur = local_sha(logical, path) if path.exists() else None
         rec = st["files"].get(logical)
         th = sha(theirs)
         if cur == th:
             st["files"][logical] = th
             continue
-        if cur == rec:  # local untouched since last sync -> take theirs
-            atomic_write(path, theirs, hdr.get("mode"), hdr.get("mtime"))
+        if dry is not None:
+            if cur == rec:
+                note("update" if path.exists() else "new", logical, path, len(theirs))
+            elif path.exists():  # merge() is not run: it can notify and save .conflict files
+                note("merge", logical, path, len(theirs))
+            else:
+                note("restore", logical, path, len(theirs))
+        elif cur == rec:  # local untouched since last sync -> take theirs
+            atomic_write(path, import_bytes(logical, path, theirs), hdr.get("mode"), hdr.get("mtime"))
         elif path.exists():  # both sides changed
             b = read_blob(base, name) if base else None
             bdata = split_blob(b)[1] if b else None
-            merged = merge(cfg, logical, bdata, path.read_bytes(), theirs,
+            merged = merge(cfg, logical, bdata, export_bytes(logical, path) or b"", theirs,
                            path.stat().st_mtime, hdr.get("mtime", 0), path)
-            atomic_write(path, merged, hdr.get("mode"))
+            atomic_write(path, import_bytes(logical, path, merged), hdr.get("mode"))
         else:  # deleted locally, changed remotely -> remote wins
-            atomic_write(path, theirs, hdr.get("mode"), hdr.get("mtime"))
+            atomic_write(path, import_bytes(logical, path, theirs), hdr.get("mode"), hdr.get("mtime"))
         st["files"][logical] = th
 
 
-def push_local(cfg, st, allow_mass_delete=False):
-    """Encrypt local changes on top of the store and push. True if done."""
-    local = local_files(cfg)
+def push_local(cfg, st, allow_mass_delete=False, dry=None, skip=()):
+    """Encrypt local changes on top of the store and push. True if done.
+    With `dry` (a list), record what would be pushed in it and change nothing;
+    files in `skip` are ones the pull side of the dry run already accounts for."""
+    forget_out_of_scope(st)
+    local = {k: v for k, v in local_files(cfg).items() if k not in skip}
     pmap = project_map(Path(cfg["claude_dir"]))
     gone = []
     for logical in st["files"]:
@@ -482,15 +774,29 @@ def push_local(cfg, st, allow_mass_delete=False):
         tp = target_path(cfg, logical, pmap)
         if tp is None or path_locked(tp):
             continue  # project dir gone/unmapped or fscrypt-locked: not a deletion
-        gone.append(logical)
+        if logical not in skip:
+            gone.append(logical)
     total = len(st["files"])
+    if dry is not None:
+        for logical, p in local.items():
+            if local_sha(logical, p) not in (None, st["files"].get(logical)):
+                kind = "update" if logical in st["files"] else "new"
+                dry.append(("push", kind, logical, p, p.stat().st_size))
+        for logical in gone:
+            dry.append(("push", "delete", logical, target_path(cfg, logical, pmap), None))
+        if not allow_mass_delete and len(gone) >= MASS_DELETE_MIN and 2 * len(gone) > total:
+            dry.append(("refuse", "mass-del", f"{len(gone)} of {total} synced files; "
+                        "a real sync stops here unless run with --allow-mass-delete", None, None))
+        return True
     if not allow_mass_delete and len(gone) >= MASS_DELETE_MIN and 2 * len(gone) > total:
         raise Abort(f"refusing to propagate deletion of {len(gone)} of {total} synced files "
                     f"(e.g. {gone[0]}); if intended, run `claude-sync sync --allow-mass-delete`",
                     notify=True)
     changed = False
     for logical, p in local.items():
-        data = p.read_bytes()
+        data = export_bytes(logical, p)
+        if data is None:  # settings.json that is not valid JSON: wait for it to be
+            continue
         h = sha(data)
         if st["files"].get(logical) == h:
             continue
@@ -519,6 +825,69 @@ def push_local(cfg, st, allow_mass_delete=False):
         return False  # lost a race: state not saved, caller refetches
     st["base"] = git("rev-parse", "HEAD").stdout.decode().strip()
     save_state(st)
+    return True
+
+
+def _size(n):
+    if n is None:
+        return ""
+    for unit in ("B", "KB", "MB"):
+        if n < 1024 or unit == "MB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def dry_run(allow_mass_delete=False):
+    """What one sync cycle would pull and push, changing nothing: not ~/.claude,
+    not the state file, not the store, not the remote. The remote is fetched
+    into a throwaway clone of the store. On a machine with no config yet, shows
+    what a first sync from ~/.claude would push."""
+    global STORE, _salt
+    configured = CFG_FILE.exists()
+    cfg = load_cfg() if configured else {"claude_dir": str(HOME / ".claude")}
+    cdir = Path(cfg["claude_dir"])
+    if not cdir.is_dir():
+        raise Abort(f"{cdir} missing")
+    if dir_locked(cdir):
+        raise Abort(f"{cdir} is locked (fscrypt key not loaded)")
+    _pid_cache.clear()
+    locked = []
+    local_files(cfg, locked)
+    st = load_state() if configured else {"base": None, "files": {}, "names": {}}
+    acts = []
+    real = STORE
+    with tempfile.TemporaryDirectory(prefix="claude-sync-dry-") as td:
+        try:
+            if configured:
+                url = git("remote", "get-url", "origin").stdout.decode().strip()
+                STORE = Path(td) / "store"
+                git("clone", "-q", "--no-checkout", str(real), str(STORE), cwd=td)
+                git("remote", "set-url", "origin", url)
+                git("fetch", "-q", "origin", BRANCH)
+                head = git("rev-parse", f"origin/{BRANCH}").stdout.decode().strip()
+                git("reset", "-q", "--hard", head)
+                _salt = None
+                check_trust(cfg)
+                blob_name("probe")  # not approved yet: stops here, as sync does
+                apply_remote(cfg, st, head, dry=acts)
+            pulled = {a[2] for a in acts}
+            push_local(cfg, st, allow_mass_delete, dry=acts, skip=pulled)
+        finally:
+            STORE, _salt = real, None
+
+    print("dry run: nothing was written or pushed")
+    if not configured:
+        print(f"not configured: showing what a first sync of {cdir} would push")
+    order = {"pull": 0, "push": 1, "refuse": 2}
+    for side, kind, logical, path, size in sorted(acts, key=lambda a: (order[a[0]], a[1], a[2])):
+        where = f"  ({path})" if logical.startswith("projects/") and path else ""
+        print(f"{side:6} {kind:8} {_size(size):>9}  {logical}{where}")
+    for d in locked:
+        print(f"{'skip':6} {'locked':8} {'':>9}  {d}")
+    count = lambda side, *kinds: sum(1 for a in acts if a[0] == side and (not kinds or a[1] in kinds))
+    pushed = sum(a[4] or 0 for a in acts if a[0] == "push")
+    print(f"\n{count('pull') - count('pull', 'held')} to pull, {count('pull', 'held')} held back, "
+          f"{count('push')} to push ({_size(pushed)}), {len(locked)} locked dirs skipped")
     return True
 
 
@@ -650,7 +1019,7 @@ def cmd_status(a):
     st = load_state()
     locked = []
     local = local_files(cfg, locked)
-    pend = [k for k, p in local.items() if st["files"].get(k) != sha(p.read_bytes())]
+    pend = [k for k, p in local.items() if local_sha(k, p) not in (None, st["files"].get(k))]
     conflicts = [str(p) for p in Path(cfg["claude_dir"]).rglob("*.conflict-*")]
     print(f"machine: {cfg['machine']}\nremote: {cfg['remote']}\nbase: {st['base']}")
     print(f"tracked: {len(st['files'])}  local changes pending: {len(pend)}")
@@ -723,7 +1092,9 @@ def main():
     p = sub.add_parser("sync")
     p.add_argument("--allow-mass-delete", action="store_true",
                    help="push even if this cycle deletes most synced files")
-    p.set_defaults(fn=lambda a: sync(allow_mass_delete=a.allow_mass_delete))
+    p.add_argument("--dry-run", action="store_true",
+                   help="list what this cycle would pull and push, and change nothing")
+    p.set_defaults(fn=lambda a: (dry_run if a.dry_run else sync)(allow_mass_delete=a.allow_mass_delete))
     for n, f in (("daemon", cmd_daemon), ("status", cmd_status)):
         sub.add_parser(n).set_defaults(fn=f)
     a = ap.parse_args()

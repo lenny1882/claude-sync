@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Two simulated machines (separate HOME dirs) syncing through a local bare repo."""
-import json, os, shutil, subprocess, sys, tempfile, unittest
+import json, os, re, shutil, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.dont_write_bytecode = True  # no __pycache__ in the checkout
@@ -34,9 +34,10 @@ class Machine:
         self.name = name
         (self.home / ".claude").mkdir(parents=True)
         self.env = {**os.environ, "HOME": str(self.home)}
+        self.bin = BIN
 
     def cs(self, *args, ok=True):
-        r = subprocess.run([sys.executable, str(BIN), *args], env=self.env,
+        r = subprocess.run([sys.executable, str(self.bin), *args], env=self.env,
                            capture_output=True, text=True)
         if ok and r.returncode:
             raise AssertionError(f"{self.name}: claude-sync {args}: {r.stderr}")
@@ -83,10 +84,10 @@ class SyncTest(unittest.TestCase):
 
     def test_roundtrip_and_encryption(self):
         self.a.write("CLAUDE.md", "secret-marker-123\n")
-        self.a.write("skills/x/SKILL.md", "skill\n")
+        self.a.write("agents/x.md", "skill\n")
         self.sync_both()
         self.assertEqual(self.b.read("CLAUDE.md"), "secret-marker-123\n")
-        self.assertEqual(self.b.read("skills/x/SKILL.md"), "skill\n")
+        self.assertEqual(self.b.read("agents/x.md"), "skill\n")
         # nothing readable in the remote: grep every object in every commit
         out = subprocess.run(["git", "--git-dir", self.remote, "grep", "-a", "-e", "secret-marker",
                               "-e", "CLAUDE", "-e", "SKILL", "data"], capture_output=True)
@@ -230,6 +231,206 @@ class SyncTest(unittest.TestCase):
         self.b.cs("sync")
         self.assertFalse(self.b.path("rules/r0.md").exists())
         self.assertEqual(self.b.read("CLAUDE.md"), "keep\n")
+
+    def snapshot(self, m):
+        """Every file under a machine's home, store and state included, by content."""
+        return {str(p.relative_to(m.home)): p.read_bytes()
+                for p in sorted(m.home.rglob("*")) if p.is_file() and not p.is_symlink()}
+
+    def remote_head(self):
+        return subprocess.run(["git", "--git-dir", self.remote, "rev-parse", "data"],
+                              capture_output=True, text=True).stdout
+
+    def dry_lines(self, m, *args):
+        out = m.cs("sync", "--dry-run", *args).stdout
+        return {" ".join(l.split()[:2]) + " " + l.split()[-1]
+                for l in out.splitlines() if l.split() and l.split()[0] in ("pull", "push", "refuse")}, out
+
+    def test_dry_run_lists_both_sides_and_changes_nothing(self):
+        self.a.write("CLAUDE.md", "one\n")
+        self.a.write("rules/r.md", "keep\n")
+        self.a.write("rules/s.md", "keep\n")
+        self.sync_both()
+        self.a.write("CLAUDE.md", "two\n"); self.a.cs("sync")   # remote change for b
+        self.b.write("commands/n.md", "s\n")                # new on b
+        self.b.path("rules/r.md").unlink()                      # deleted on b
+        before, head = self.snapshot(self.b), self.remote_head()
+        lines, out = self.dry_lines(self.b)
+        self.assertEqual(lines, {"pull update CLAUDE.md", "push new commands/n.md",
+                                 "push delete rules/r.md"}, out)
+        self.assertEqual(self.snapshot(self.b), before)
+        self.assertEqual(self.remote_head(), head)
+        self.b.cs("sync")  # the real cycle does what the dry run said
+        self.assertEqual(self.b.read("CLAUDE.md"), "two\n")
+        self.a.cs("sync")
+        self.assertEqual(self.a.read("commands/n.md"), "s\n")
+        self.assertFalse(self.a.path("rules/r.md").exists())
+
+    def test_dry_run_reports_merge_and_mass_delete_refusal(self):
+        for i in range(3):
+            self.a.write(f"rules/r{i}.md", f"{i}\n")
+        self.a.write("CLAUDE.md", "base\n")
+        self.sync_both()
+        self.a.write("CLAUDE.md", "from a\n"); self.a.cs("sync")
+        self.b.write("CLAUDE.md", "from b\n")
+        shutil.rmtree(self.b.path("rules"))  # 3 of 4 synced files vanish
+        before = self.snapshot(self.b)
+        lines, out = self.dry_lines(self.b)
+        self.assertIn("pull merge CLAUDE.md", lines, out)
+        self.assertIn("push delete rules/r0.md", lines, out)
+        self.assertTrue(any(l.startswith("refuse mass-del") for l in lines), out)
+        self.assertEqual(self.snapshot(self.b), before)
+        self.assertEqual(self.b.read("CLAUDE.md"), "from b\n")  # merge not run, no .conflict file
+
+    def test_dry_run_on_unconfigured_machine_shows_first_push(self):
+        c = Machine(self.td.name, "c")
+        c.write("CLAUDE.md", "x\n")
+        c.write("skills/s/SKILL.md", "s\n")
+        c.write("commands/c.md", "c\n")
+        c.write("hooks/h.sh", "h\n")              # skills/ and hooks/ are not synced
+        c.write("output-styles/s.md", "s\n")
+        c.write("reference/r.md", "r\n")
+        c.write("auth-recipes/a.md", "a\n")
+        for rel in ("plans/p.md", "bin/b", "history.jsonl", "session-colors/green",
+                    "settings.json.bak-x", "CLAUDE.md.bak", "voice-decision-pipeline/x.json"):
+            c.write(rel, "x\n")                   # per machine, never synced
+        c.write("settings.local.json", "{}")       # never synced
+        c.write("projects/-p/t.jsonl", "{}\n")     # transcripts never synced
+        lines, out = self.dry_lines(c)
+        self.assertIn("not configured", out)
+        self.assertEqual(lines, {"push new CLAUDE.md", "push new commands/c.md",
+                                 "push new output-styles/s.md", "push new reference/r.md",
+                                 "push new auth-recipes/a.md"}, out)
+        self.assertFalse((c.home / ".config").exists())
+        self.assertFalse((c.home / ".local").exists())
+
+    def test_settings_sync_except_machine_local_keys(self):
+        a_local = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "a-hook"}]}]},
+                   "statusLine": {"type": "command", "command": "a-status"}}
+        self.a.write("settings.json", json.dumps({
+            "model": "opus", **a_local,
+            "sandbox": {"enabled": True, "network": {"allowedDomains": ["a.local"]},
+                        "filesystem": {"allowWrite": ["/a"]}, "excludedCommands": ["a *"]}}))
+        self.b.write("settings.json", json.dumps({
+            "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "b-hook"}]}]},
+            "sandbox": {"network": {"allowedDomains": ["b.local"]}}}))
+        self.a.cs("sync"); self.b.cs("sync")
+        b = json.loads(self.b.read("settings.json"))
+        self.assertEqual(b["model"], "opus")                     # shared keys arrive
+        self.assertTrue(b["sandbox"]["enabled"])
+        self.assertEqual(b["hooks"]["Stop"][0]["hooks"][0]["command"], "b-hook")  # b's own kept
+        self.assertEqual(b["sandbox"]["network"]["allowedDomains"], ["b.local"])
+        self.assertNotIn("statusLine", b)                         # a's local keys never arrive
+        self.assertNotIn("filesystem", b["sandbox"])
+        self.assertNotIn("excludedCommands", b["sandbox"])
+        self.b.write("settings.json", json.dumps({**b, "theme": "dark"}))
+        self.b.cs("sync"); self.a.cs("sync")
+        a = json.loads(self.a.read("settings.json"))
+        self.assertEqual(a["theme"], "dark")
+        self.assertEqual({k: a[k] for k in a_local}, a_local)     # a's own kept
+        self.assertEqual(a["sandbox"]["network"]["allowedDomains"], ["a.local"])
+        out = subprocess.run(["git", "--git-dir", self.remote, "grep", "-a", "-e", "a-hook",
+                              "-e", "b-hook", "data"], capture_output=True)
+        self.assertEqual(out.returncode, 1)
+
+    def test_plugin_records_are_not_synced(self):
+        self.a.write("plugins/installed_plugins.json", "{}")
+        self.a.write("plugins/known_marketplaces.json", "{}")
+        self.a.write("CLAUDE.md", "x\n")
+        self.sync_both()
+        self.assertEqual(self.b.read("CLAUDE.md"), "x\n")
+        self.assertFalse(self.b.path("plugins").exists())
+
+    def _mods_settings(self, tools):
+        return {"extraKnownMarketplaces": {
+                    "gsd-plugin": {"source": {"source": "github", "repo": "x/gsd-plugin"}},
+                    "id-notes": {"source": {"source": "directory", "path": f"{tools}/id-notes"}}},
+                "enabledPlugins": {"gsd@gsd-plugin": True, "id-notes@id-notes": True}}
+
+    def test_mods_from_a_local_marketplace_stay_on_each_machine(self):
+        self.a.write("settings.json", json.dumps({"model": "opus", **self._mods_settings("/a/tools")}))
+        self.a.write("plugins/known_marketplaces.json", json.dumps(
+            {"dev": {"source": {"source": "file", "path": "/a/dev/marketplace.json"}}}))
+        s = json.loads(self.a.read("settings.json"))
+        s["enabledPlugins"]["devmod@dev"] = True         # marketplace known only to Claude Code
+        self.a.write("settings.json", json.dumps(s))
+        self.b.write("settings.json", json.dumps({"extraKnownMarketplaces": {
+            "id-notes": {"source": {"source": "directory", "path": "/b/tools/id-notes"}}},
+            "enabledPlugins": {"id-notes@id-notes": False}}))
+        self.a.cs("sync"); self.b.cs("sync")
+        b = json.loads(self.b.read("settings.json"))
+        self.assertEqual(b["model"], "opus")
+        self.assertEqual(b["extraKnownMarketplaces"], {         # GitHub arrives, b's own mod kept
+            "gsd-plugin": {"source": {"source": "github", "repo": "x/gsd-plugin"}},
+            "id-notes": {"source": {"source": "directory", "path": "/b/tools/id-notes"}}})
+        self.assertEqual(b["enabledPlugins"], {"gsd@gsd-plugin": True, "id-notes@id-notes": False})
+        b["theme"] = "dark"
+        self.b.write("settings.json", json.dumps(b))
+        self.b.cs("sync"); self.a.cs("sync")
+        a = json.loads(self.a.read("settings.json"))
+        self.assertEqual(a["theme"], "dark")
+        self.assertEqual(a["extraKnownMarketplaces"]["id-notes"]["source"]["path"],
+                         "/a/tools/id-notes")                  # a's own mod kept
+        self.assertEqual(a["enabledPlugins"], {"gsd@gsd-plugin": True,
+                                               "id-notes@id-notes": True, "devmod@dev": True})
+
+    def test_mod_entries_pushed_by_an_older_version_are_not_applied(self):
+        old = Path(self.td.name) / "claude-sync-old"  # a version that synced them
+        old.write_text(BIN.read_text().replace(
+            'LOCAL_MARKETPLACE_SOURCES = {"directory", "file"}', "LOCAL_MARKETPLACE_SOURCES = set()"))
+        self.a.bin = old
+        self.a.write("settings.json", json.dumps(self._mods_settings("/a/tools")))
+        self.b.write("settings.json", json.dumps({"model": "opus"}))
+        self.a.cs("sync"); self.b.cs("sync")
+        b = json.loads(self.b.read("settings.json"))
+        self.assertEqual(b["extraKnownMarketplaces"], {
+            "gsd-plugin": {"source": {"source": "github", "repo": "x/gsd-plugin"}}})
+        self.assertEqual(b["enabledPlugins"], {"gsd@gsd-plugin": True})
+
+    def test_memory_without_transcripts_is_matched_by_its_folder_name(self):
+        def clone(m, where):
+            d = m.home / where
+            d.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+            subprocess.run(["git", "-C", str(d), "remote", "add", "origin",
+                            "git@bitbucket.org:me/some-api.git"], check=True)
+            return d
+        da = clone(self.a, "dev/team_app-x/some-api")  # "_" and "-" both become "-"
+        pa = self.a.path("projects/" + re.sub(r"[^A-Za-z0-9]", "-", str(da)))
+        (pa / "memory").mkdir(parents=True)                    # no transcript in it
+        (pa / "memory" / "m.md").write_text("from a\n")
+        db = clone(self.b, "repos/some-api")
+        pb = self.b.path("projects/" + re.sub(r"[^A-Za-z0-9]", "-", str(db)))
+        pb.mkdir(parents=True)
+        (pb / "s.jsonl").write_text(json.dumps({"cwd": str(db)}) + "\n")
+        self.sync_both()
+        self.assertEqual((pb / "memory" / "m.md").read_text(), "from a\n")
+
+    def test_skills_and_hooks_from_an_older_version_are_left_alone(self):
+        old = Path(self.td.name) / "claude-sync-old"  # a version that still synced them
+        old.write_text(BIN.read_text().replace(
+            'INCLUDE_DIRS = ["rules", "agents", "commands", "output-styles", "reference", "auth-recipes"]',
+            'INCLUDE_DIRS = ["rules", "skills", "agents", "commands", "hooks"]'))
+        self.a.bin = old
+        self.a.write("CLAUDE.md", "x\n")
+        self.a.write("skills/k/SKILL.md", "k\n")
+        self.a.write("hooks/h.sh", "h\n")
+        self.a.cs("sync")
+        n = remote_blobs(self.remote)
+        self.b.cs("sync")
+        self.assertEqual(self.b.read("CLAUDE.md"), "x\n")
+        self.assertFalse(self.b.path("skills/k").exists())   # not applied
+        self.assertFalse(self.b.path("hooks/h.sh").exists())
+        self.a.bin = BIN                                     # a upgrades
+        self.a.cs("sync"); self.b.cs("sync")
+        self.assertEqual(remote_blobs(self.remote), n)       # not deleted from the store
+        self.assertEqual(self.a.read("skills/k/SKILL.md"), "k\n")
+        self.a.write("skills/k/SKILL.md", "k2\n")            # later edits are not pushed
+        before = subprocess.run(["git", "--git-dir", self.remote, "rev-parse", "data"],
+                                capture_output=True, text=True).stdout
+        self.a.cs("sync")
+        self.assertEqual(before, subprocess.run(["git", "--git-dir", self.remote, "rev-parse",
+                                                 "data"], capture_output=True, text=True).stdout)
 
 
 def _fscrypt_mount():
