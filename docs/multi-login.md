@@ -60,7 +60,7 @@ Part of claude-sync, because which entries are shared and which are a login's ow
 
 **`login add <name> [--env KEY=VALUE ...] [--no-login]`**: a new login, on a new machine or an existing one.
 1. Make `~/.claude` if it is missing (a new machine), with the shared folders empty (the synced folders, `projects/`, `plugins/`, `skills/`, `hooks/`, `plans/`), and `~/.claude-<name>/`, private to you (mode 700), encrypted like `~/.claude` (see "Decided").
-2. Link every shared entry of `~/.claude` into it, and the synced files even before they exist (Claude Code creates the shared file through the link; tested). A correct link already there is left alone, so re-running is safe; anything else at that path stops the command, which says what is there and changes nothing.
+2. Link every shared entry of `~/.claude` into it (see "Which entries are shared" below), and the synced files even before they exist (Claude Code creates the shared file through the link; tested). A correct link already there is left alone, so re-running is safe; anything else at that path stops the command, which says what is there and changes nothing.
 3. Write the login's launcher, `~/.local/bin/claude-<name>` (see "Decided"), with any `--env` (added to the login's earlier ones; `~` is expanded). Record the login in `~/.config/claude-sync/logins.json`. Write the `claude` guard function to `~/.config/claude-sync/logins.sh`, and add one line sourcing it to `~/.bashrc` and `~/.zshrc` (whichever exist).
 4. Sign in: runs `claude-<name> auth login`. With `--no-login`, or with no terminal, it prints that command instead.
 5. Check the links, as `login check` does. If `~/.claude` is still signed in as a login of its own, it says so and names `login migrate`.
@@ -75,18 +75,26 @@ On a new machine: install claude-sync, `init` or `join` (which fills `~/.claude`
 3. Make `~/.claude-<name>/` and move the login's own entries into it from `~/.claude`, and `~/.claude.json` from `$HOME`. The login keeps its credentials, history and sessions.
 4. Link everything else, as `login add` does, and write the launcher and guard.
 5. Start the service again if it was running. claude-sync's folder is still `~/.claude` and no synced file moved, so the next sync has nothing to do.
-6. `--dry-run` lists each move and link, and does none. Claude Code running with `~/.claude` does not stop it: it prints a warning naming the PIDs, since the real run would refuse.
+6. `--dry-run` lists each move and link, and each entry on no list that it would not link, and does none. Claude Code running with `~/.claude` does not stop it: it prints a warning naming the PIDs, since the real run would refuse.
 
-**`login check [--dry-run]`**: for every login, link any entry added to `~/.claude` since; re-link a plain file Claude Code left where a link was, when its content is the shared file's; report anything else in the way, a missing or locked login folder, and a login folder less protected than `~/.claude`, and exit 1 if there is any. Rewrite launchers and the guard if they changed, and plugin paths recorded through a login (`~/.claude-<name>/plugins/...` in `installed_plugins.json` and `known_marketplaces.json`) to `~/.claude/plugins/`. Worth running after a Claude Code update, in case a new version replaces links when it saves; `status` runs it too. `--dry-run` reports only.
+**`login check [--dry-run]`**: for every login, link any shared entry added to `~/.claude` since; report each entry of `~/.claude` on no list (linked into no login); re-link a plain file Claude Code left where a link was, when its content is the shared file's; report anything else in the way, a missing or locked login folder, and a login folder less protected than `~/.claude`, and exit 1 if there is any. Rewrite launchers and the guard if they changed, and plugin paths recorded through a login (`~/.claude-<name>/plugins/...` in `installed_plugins.json` and `known_marketplaces.json`) to `~/.claude/plugins/`. Worth running after a Claude Code update, in case a new version replaces links when it saves; `status` runs it too. `--dry-run` reports only.
 
 **`login list`**: each login, its folder, its launcher and its `--env`.
 
 **`login remove <name> [--yes]`**: refuse while Claude Code is running as that login. Run `login check`, so plugin paths through this login are fixed first. Remove the launcher and the links; nothing in `~/.claude` is touched. The login's own files (credentials, `.claude.json`, history) are deleted with `--yes` or when confirmed at the prompt; otherwise the folder is kept with only them in it. The guard is rewritten without it, and with no logins left it no longer refuses anything.
 
-**The list of a login's own entries** is `OWN_ENTRIES` in `bin/claude-sync`: `.credentials.json`, `.claude.json`, `remote/`, `policy-limits.json*`, `remote-settings.json*` (per account: seen in a fresh login), `statsig/`, and Claude Code's working files as listed in the README.
+## Which entries are shared
+Every top-level entry of `~/.claude` is on one of three lists, or on none:
+
+- **A login's own entries**, `OWN_ENTRIES` in `bin/claude-sync`: `.credentials.json`, `.claude.json`, `remote/`, `policy-limits.json*`, `remote-settings.json*` (per account: seen in a fresh login), `statsig/`, and Claude Code's working files as listed in the README. Moved by `migrate`, never linked. This list wins over the others.
+- **Never linked**, `_SKIP_LINK` in `bin/claude-sync`: claude-sync's own `.cs-*` temporary files, `*.tmp`, `.DS_Store`.
+- **Shared**, linked into every login: the synced files and folders and the shared folders (`projects/`, `plugins/`, `skills/`, `hooks/`, `plans/`), built in; and every name or `fnmatch` pattern in `~/.claude/login-settings/shared.txt`, one per line, `#` starting a comment. That file is in `login-settings/`, so it syncs: a name classified on one machine is classified on every machine. Package folders go there (see "Package state folders are shared" under "Decided").
+
+An entry on no list is linked into no login, and `login check` (so `status`) reports it and exits 1 until it is added to `shared.txt` or deleted. A new entry from a Claude Code update or a new package is therefore never shared across accounts without a decision; the cost is that a new package's folder is missing from every login until its name is added. An entry that is per account belongs in `OWN_ENTRIES`, which is a change to claude-sync. A link a login already has is left alone when its name leaves the list.
 
 ## Changes to claude-sync (made)
 - The `login` commands above, and the list of a login's own entries.
+- The list of shared entries, `login-settings/shared.txt`, and the report of entries on no list.
 - `login-settings/` added to the synced folders (`INCLUDE_DIRS`).
 - `status` runs `login check` when there are logins.
 - Nothing else: claude-sync still syncs `~/.claude`, its store holds logical paths, and one-login, multi-login and not-yet-migrated machines share it.

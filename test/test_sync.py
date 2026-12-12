@@ -781,6 +781,7 @@ class LoginTest(unittest.TestCase):
         la = self.h / ".claude-a"
         self.m.write("output-styles/o.md", "o\n")
         self.m.write("newthing/x", "x\n")
+        self.m.write("login-settings/shared.txt", "# package folders\nnewthing\n")
         (la / "CLAUDE.md").unlink()
         (la / "CLAUDE.md").write_text("c\n")  # replaced by a copy: re-linked
         self.login("check")
@@ -793,6 +794,35 @@ class LoginTest(unittest.TestCase):
         self.assertEqual((la / "CLAUDE.md").read_text(), "different\n")  # not touched
         r = self.login("check", "--dry-run", ok=False)
         self.assertEqual(r.returncode, 1)
+
+    def test_unlisted_entries_are_reported_not_linked(self):
+        self.m.write("CLAUDE.md", "c\n")
+        self.m.write("pkg-a/x", "x\n")
+        self.m.write("pkg-b/x", "x\n")
+        self.m.write("unknown.json", "{}")
+        self.m.write("login-settings/shared.txt", "pkg-*  # packages\nhistory.jsonl\n")
+        self.m.write("history.jsonl", "h\n")
+        r = self.login("add", "a", "--no-login", ok=False)
+        la = self.h / ".claude-a"
+        self.assertIn(f"{self.h}/.claude/unknown.json is on no list", r.stdout)
+        self.assertTrue((la / "pkg-a").is_symlink())
+        self.assertTrue((la / "pkg-b").is_symlink())
+        self.assertTrue((la / "CLAUDE.md").is_symlink())
+        self.assertFalse(os.path.lexists(la / "unknown.json"))
+        self.assertFalse(os.path.lexists(la / "history.jsonl"))  # a login's own wins over the list
+        r = self.login("check", ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("unknown.json is on no list", r.stdout)
+        (self.h / ".claude/login-settings/shared.txt").write_text("pkg-*\nunknown.json\n")
+        self.login("check")
+        self.assertTrue((la / "unknown.json").is_symlink())
+
+    def test_migrate_dry_run_names_unlisted_entries(self):
+        self.make_single_login()
+        self.m.write("leftover/x", "x\n")
+        r = self.login("migrate", "a", "--dry-run")
+        self.assertIn(f"would not link: {self.h}/.claude/leftover is on no list", r.stdout)
+        self.assertNotIn("would link " + str(self.h / ".claude-a/leftover"), r.stdout)
 
     def test_check_rewrites_plugin_paths(self):
         self.login("add", "a", "--no-login")

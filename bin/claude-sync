@@ -1086,6 +1086,9 @@ WantedBy=default.target
 # other entry of ~/.claude. Claude Code saves through links, so a change made
 # from any login lands in the one shared file.
 SHARED = HOME / ".claude"
+# Names (or fnmatch patterns) of further entries of ~/.claude every login
+# links, such as package folders. Synced, in login-settings/.
+SHARED_LIST = SHARED / "login-settings" / "shared.txt"
 BIN_DIR = HOME / ".local" / "bin"
 LOGINS_FILE = CFG_DIR / "logins.json"
 GUARD_FILE = CFG_DIR / "logins.sh"
@@ -1156,13 +1159,53 @@ def check_name(name):
                     "(and not 'sync', which is claude-sync itself)")
 
 
+def shared_patterns():
+    """Names of ~/.claude every login links: claude-sync's own synced paths
+    and shared folders, plus the names or patterns in SHARED_LIST (one per
+    line, `#` starts a comment). That file syncs, so a name classified on one
+    machine is classified on all of them."""
+    pats = set(INCLUDE_FILES) | set(SHARED_DIRS)
+    try:
+        lines = SHARED_LIST.read_text().splitlines()
+    except (FileNotFoundError, NotADirectoryError):
+        lines = []
+    for line in lines:
+        line = line.split("#", 1)[0].strip()
+        if line:
+            pats.add(line)
+    return pats
+
+
+def _listed(name, pats):
+    from fnmatch import fnmatch
+    return any(fnmatch(name, pat) for pat in pats)
+
+
 def shared_names():
-    """Entries of ~/.claude a login links: what is there, plus the synced
-    paths and shared folders, made or linked ahead of their arrival."""
+    """Entries of ~/.claude a login links: what is there and listed shared,
+    plus the synced paths and shared folders, made or linked ahead of their
+    arrival. A login's own entries win over the list."""
+    pats = shared_patterns()
     names = set(INCLUDE_FILES) | set(SHARED_DIRS)
     if SHARED.is_dir():
         names |= {e.name for e in os.scandir(SHARED)}
-    return sorted(n for n in names if not is_own(n) and not _skip_link(n))
+    return sorted(n for n in names
+                  if not is_own(n) and not _skip_link(n) and _listed(n, pats))
+
+
+def unclassified_names():
+    """Entries of ~/.claude on no list: not a login's own, not skipped, not
+    listed shared. They are linked into no login until classified."""
+    if not SHARED.is_dir():
+        return []
+    pats = shared_patterns()
+    return sorted(e.name for e in os.scandir(SHARED)
+                  if not is_own(e.name) and not _skip_link(e.name) and not _listed(e.name, pats))
+
+
+def unclassified_problems():
+    return [f"{SHARED / n} is on no list, so no login links it: add it to {SHARED_LIST} "
+            "to share it, or delete it" for n in unclassified_names()]
 
 
 def _describe(p):
@@ -1442,6 +1485,7 @@ def check_logins(dry=False):
         return [f"{SHARED} is locked (fscrypt): logins not checked"]
     if not dry:
         ensure_shared()
+    problems += unclassified_problems()
     for name, info in sorted(logins.items()):
         ldir = login_dir(name)
         if not ldir.is_dir():
@@ -1559,6 +1603,8 @@ def cmd_login_migrate(a):
         print(f"would back up {SHARED} and {HOME / '.claude.json'} first")
         for n in plan_links(ldir)[0] if ldir.exists() else shared_names():
             print(f"would link {ldir / n} -> {SHARED / n}")
+        for pr in unclassified_problems():
+            print("would not link:", pr)
         return
     was_running = _service("stop")
     try:
