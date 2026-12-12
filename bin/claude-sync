@@ -1115,7 +1115,9 @@ OWN_ENTRIES = [".credentials.json", ".claude.json", "remote",
 # Code's per-session mod build folders, keyed by session id like the session
 # data in projects/, so a session resumed from another login finds them.
 SHARED_DIRS = INCLUDE_DIRS + ["projects", "plugins", "skills", "hooks", "plans", "bin", "dev-mods"]
-_SKIP_LINK = [".cs-*", "*.tmp", "*.tmp.*", ".DS_Store"]
+# Never linked and never reported: temporary files, and backups
+# (settings.json.bak-*, which installers write on every run, CLAUDE.md.bak).
+_SKIP_LINK = [".cs-*", "*.tmp", "*.tmp.*", ".DS_Store", "*.bak*"]
 # `claude <these>` still runs with no login chosen: they write to ~/.claude,
 # where installers and plugins belong.
 GUARD_ALLOWED = ["plugin", "plugins", "install", "update", "upgrade", "doctor",

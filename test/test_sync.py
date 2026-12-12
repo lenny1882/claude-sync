@@ -800,6 +800,8 @@ class LoginTest(unittest.TestCase):
         self.m.write("pkg-a/x", "x\n")
         self.m.write("pkg-b/x", "x\n")
         self.m.write("unknown.json", "{}")
+        self.m.write("settings.json.bak-pkg", "{}")
+        self.m.write("CLAUDE.md.bak", "old\n")
         self.m.write("login-settings/shared.txt", "pkg-*  # packages\nhistory.jsonl\n")
         self.m.write("history.jsonl", "h\n")
         r = self.login("add", "a", "--no-login", ok=False)
@@ -812,6 +814,9 @@ class LoginTest(unittest.TestCase):
             self.assertTrue((la / d).is_symlink(), d)
             self.assertTrue((self.h / ".claude" / d).is_dir(), d)
         self.assertFalse(os.path.lexists(la / "unknown.json"))
+        for b in ("settings.json.bak-pkg", "CLAUDE.md.bak"):  # backups: skipped, not reported
+            self.assertFalse(os.path.lexists(la / b), b)
+            self.assertNotIn(b, r.stdout)
         self.assertFalse(os.path.lexists(la / "history.jsonl"))  # a login's own wins over the list
         r = self.login("check", ok=False)
         self.assertEqual(r.returncode, 1)
