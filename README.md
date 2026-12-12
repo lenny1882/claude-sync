@@ -22,7 +22,8 @@ output styles, reference files, auth recipes, settings, per-project auto-memory)
 | `projects/*/memory/`, work projects included | Transcripts and session data in project folders (`*.jsonl`, `<session-id>/` with subagent logs and tool results, `bridge-pointer.json`) |
 | | `bin/`: `claude-session`, from session-colour's installer, which also adds the shell alias that runs it |
 | | Package state: `voice-decision-pipeline/`, `statusline-state/`, `handoff-gate/`, `session-colors/`, `inventory-guard/`, `claude-guard-hooks/`. Each package's record of this machine's sessions and data. |
-| | Claude Code's working files: `history.jsonl` (prompt history, pasted text included), `sessions/`, `session-env/`, `shell-snapshots/`, `file-history/`, `jobs/`, `paste-cache/`, `uploads/`, `cache/`, `state/`, `stats-cache.json`, `mcp-needs-auth-cache.json`, `.last-cleanup`, `.last-update-result.json`, `telemetry/`, `downloads/`, `daemon*`, `ide/`, `bridge-spawn/`, `child-logs/`, `backups/`, `feedback/`, `debug/`, `.cc-writes/`, `seed-admin/`, `rm-guard/`, `ssh/` |
+| | Claude Code's working files: `history.jsonl` (prompt history, pasted text included), `sessions/`, `session-env/`, `shell-snapshots/`, `file-history/`, `jobs/`, `paste-cache/`, `uploads/`, `cache/`, `state/`, `stats-cache.json`, `mcp-needs-auth-cache.json`, `.last-cleanup`, `.last-update-result.json`, `telemetry/`, `downloads/`, `daemon*`, `ide/`, `bridge-spawn/`, `child-logs/`, `backups/`, `feedback/`, `debug/`, `.cc-writes/`, `seed-admin/`, `rm-guard/`, `ssh/`, `todos/` |
+| | Per account: `remote/` (the desktop app's helper and a sign-in token), `policy-limits.json*`, `remote-settings.json*`, `statsig/`; and `~/.claude.json`, which is outside `~/.claude` |
 | | Backups: `settings.json.bak-*` (written by installers, or by hand), `CLAUDE.md.bak`. Undo copies of this machine's own files. |
 | | Credentials (`.credentials.json`), `settings.local.json`, symlinks, `*.conflict-*` |
 
@@ -43,9 +44,9 @@ If `~/.claude` itself is locked, the cycle is skipped. Detection is Linux-only: 
 
 As a backstop, a cycle that would delete ≥3 synced files *and* more than half of them is refused, with a desktop notification. If that is really what you want, run `claude-sync sync --allow-mass-delete`.
 
-**fscrypt is not revocation for synced data.** Memory is also written as plaintext into every approved machine's `~/.claude`, and it stays in the store's history, which any holder of `~/.config/claude-sync/key.txt` can decrypt. Locking one machine's memory dir does not revoke that machine's access to it. Options, including a KMS wrapper, are in [docs/revocation.md](docs/revocation.md).
+**fscrypt is not revocation for synced data.** Memory is also written as plaintext into every approved machine's `~/.claude`, and it stays in the store's history, which any holder of `~/.config/claude-sync/key.txt` can decrypt. Locking one machine's memory dir does not revoke that machine's access to it. Options, including a KMS wrapper, are in the design note https://github.com/lenny1882/claude-sync/blob/main/docs/revocation.md.
 
-**Several logins on one machine:** `~/.claude` holds the shared files and is what syncs; nobody signs in there. Each login is `~/.claude-<name>`, holding its own sign-in and working files and a link to everything else in `~/.claude`, and is started with its launcher `claude-<name>`. `claude-sync login add <name>` makes one; `login migrate <name>` turns a machine's existing single login into one. The design and its decisions are in [docs/multi-login.md](docs/multi-login.md).
+**Several logins on one machine:** `~/.claude` holds the shared files and is what syncs; nobody signs in there. Each login is `~/.claude-<name>`, holding its own sign-in and working files and a link to everything else in `~/.claude`, and is started with its launcher `claude-<name>`. `claude-sync login add <name>` makes one; `login migrate <name>` turns a machine's existing single login into one. The commands and which entries are shared are under "Several logins on one machine" below; the design and the reasons for it are in https://github.com/lenny1882/claude-sync/blob/main/docs/multi-login.md.
 
 ## Conflicts
 Markdown: line-wise merge; same-line edits keep both versions (no markers). JSON objects (`settings.json`, `keybindings.json`): merged key by key against the last synced version, so different keys changed on two machines both survive; a key changed differently on both takes the newer file's value, and the other file is saved as `<file>.conflict-<machine>` (never synced), with a desktop notification where `notify-send` exists. A new machine's first sync merges its own settings with the synced ones the same way. Other binary or unparseable files: newer wins, loser saved the same way.
@@ -78,11 +79,46 @@ Machines refuse to encrypt to recipients they have not locally trusted, so write
 
 `sync --dry-run` lists what one cycle would pull (new, update, merge, restore, delete, held back) and push (new, update, delete), with sizes, the local path of each memory file, the locked directories it skips, and whether the mass-deletion backstop would stop it. It changes nothing: the remote is fetched into a throwaway clone of the store, merges are not run, and the state file is not written. On a machine not yet configured it shows what a first sync of `~/.claude` would push. Run it before the first sync on a new machine.
 
-`login add <name> [--env KEY=VALUE ...]`, `login migrate <name> [--dry-run]`, `login check [--dry-run]`, `login list`, `login remove <name> [--yes]`: several logins on one machine, each `~/.claude-<name>` linking into `~/.claude`, started with `claude-<name>`. A `claude` with no login chosen is refused in the terminal. See [docs/multi-login.md](docs/multi-login.md).
+`login add <name> [--env KEY=VALUE ...]`, `login migrate <name> [--dry-run]`, `login check [--dry-run]`, `login list`, `login remove <name> [--yes]`: several logins on one machine, each `~/.claude-<name>` linking into `~/.claude`, started with `claude-<name>`. A `claude` with no login chosen is refused in the terminal. See "Several logins on one machine".
 
 `install` writes the service file without the package installer (`--enable` starts it); `./install.sh` calls it for you.
 
 An optional `SessionStart` hook running `claude-sync sync` is only useful on ephemeral machines without a service manager; it is deliberately not installed.
+
+## Several logins on one machine
+**`login add <name> [--env KEY=VALUE ...] [--no-login]`**: a new login, on a new machine or an existing one.
+1. Make `~/.claude` if it is missing (a new machine), with the shared folders empty (the synced folders, `projects/`, `plugins/`, `skills/`, `hooks/`, `plans/`, `bin/`, `dev-mods/`), and `~/.claude-<name>/`, private to you (mode 700), encrypted like `~/.claude`.
+2. Link every shared entry of `~/.claude` into it (see "Which entries are shared"), and the synced files even before they exist (Claude Code creates the shared file through the link). A correct link already there is left alone, so re-running is safe; anything else at that path stops the command, which says what is there and changes nothing.
+3. Write the login's launcher, `~/.local/bin/claude-<name>`, with any `--env` (added to the login's earlier ones; `~` is expanded). Record the login in `~/.config/claude-sync/logins.json`. Write the `claude` guard function to `~/.config/claude-sync/logins.sh`, and add one line sourcing it to `~/.bashrc` and `~/.zshrc` (whichever exist).
+4. Sign in: runs `claude-<name> auth login`. With `--no-login`, or with no terminal, it prints that command instead.
+5. Check the links, as `login check` does. If `~/.claude` is still signed in as a login of its own, it says so and names `login migrate`.
+
+The name is lower-case letters, digits, `-` and `_`, and not `sync`. A file at `~/.local/bin/claude-<name>` not written by claude-sync stops the command.
+
+On a new machine: install claude-sync, `init` or `join` (which fills `~/.claude` from the store), then `login add` for each login. The order does not matter: a login made first sees the files through its links once they arrive.
+
+**`login migrate <name> [--dry-run]`**: a machine whose `~/.claude` is a login today.
+1. Refuse while Claude Code is running with `~/.claude` (Linux: found from each process's command line and environment; elsewhere, any `claude` process), while `~/.claude` or a folder in it is locked, when `~/.claude` holds no login (nothing to move), or when the login folder already holds one of the entries to move. Stop the claude-sync service.
+2. Back up `~/.claude` and `~/.claude.json` to one archive, `~/.local/state/claude-sync/backups/migrate-<name>-<time>.tar.gz` (mode 600).
+3. Make `~/.claude-<name>/` and move the login's own entries into it from `~/.claude`, and `~/.claude.json` from `$HOME`. The login keeps its credentials, history and sessions.
+4. Link everything else, as `login add` does, and write the launcher and guard.
+5. Start the service again if it was running. claude-sync's folder is still `~/.claude` and no synced file moved, so the next sync has nothing to do.
+6. `--dry-run` lists each move and link, and each entry on no list that it would not link, and does none. Claude Code running with `~/.claude` does not stop it: it prints a warning naming the PIDs as the first line, since the real run would refuse.
+
+**`login check [--dry-run]`**: for every login, link any shared entry added to `~/.claude` since; report each entry of `~/.claude` on no list (linked into no login); re-link a plain file Claude Code left where a link was, when its content is the shared file's; report anything else in the way, a missing or locked login folder, and a login folder less protected than `~/.claude`, and exit 1 if there is any. Rewrite launchers and the guard if they changed, and plugin paths recorded through a login (`~/.claude-<name>/plugins/...` in `installed_plugins.json` and `known_marketplaces.json`) to `~/.claude/plugins/`. Worth running after a Claude Code update, in case a new version replaces links when it saves; `status` runs it too. `--dry-run` reports only.
+
+**`login list`**: each login, its folder, its launcher and its `--env`.
+
+**`login remove <name> [--yes]`**: refuse while Claude Code is running as that login. Run `login check`, so plugin paths through this login are fixed first. Remove the launcher and the links; nothing in `~/.claude` is touched. The login's own files (credentials, `.claude.json`, history) are deleted with `--yes` or when confirmed at the prompt; otherwise the folder is kept with only them in it. The guard is rewritten without it, and with no logins left it no longer refuses anything.
+
+### Which entries are shared
+Every top-level entry of `~/.claude` is on one of three lists, or on none:
+
+- **A login's own entries**, `OWN_ENTRIES` in `bin/claude-sync`: `.credentials.json`, `.claude.json`, `remote/`, `policy-limits.json*`, `remote-settings.json*` (per account: seen in a fresh login), `statsig/`, and Claude Code's working files as listed under "What syncs". Moved by `migrate`, never linked. This list wins over the others.
+- **Never linked**, `_SKIP_LINK` in `bin/claude-sync`: claude-sync's own `.cs-*` temporary files, `*.tmp`, `.DS_Store`, and backups (`*.bak*`: `settings.json.bak-*`, which installers write on every run, and `CLAUDE.md.bak`). Not reported either, so an install does not leave `login check` failing.
+- **Shared**, linked into every login: the synced files and folders and the shared folders (`projects/`, `plugins/`, `skills/`, `hooks/`, `plans/`, `bin/`, `dev-mods/`), built in; and every name or `fnmatch` pattern in `~/.claude/login-settings/shared.txt`, one per line, `#` starting a comment. That file is in `login-settings/`, so it syncs: a name classified on one machine is classified on every machine. Package folders go there. `bin/` is built in because installers write to it, as to `skills/` and `hooks/`, so every login on a machine uses the same installs. `dev-mods/` is built in because Claude Code keys it by session id, like the session data in `projects/`: a session resumed from another login finds its mod build folders.
+
+An entry on no list is linked into no login, and `login check` (so `status`) reports it and exits 1 until it is added to `shared.txt` or deleted. A new entry from a Claude Code update or a new package is therefore never shared across accounts without a decision; the cost is that a new package's folder is missing from every login until its name is added. An entry that is per account belongs in `OWN_ENTRIES`, which is a change to claude-sync. A link a login already has is left alone when its name leaves the list.
 
 ## Update
 
@@ -96,7 +132,7 @@ Reads the newest GitHub Release, so drafts and pre-releases are skipped. Stops t
     ./uninstall.sh                 ask before editing settings.json
     ./uninstall.sh --keep-settings leave settings.json alone
 
-Stops and removes the service, the executable and the skill. The age key (`~/.config/claude-sync`) and the store (`~/.local/state/claude-sync`) are kept, so a reinstall resumes without a new `join`.
+Stops and removes the service, the executable and the skill. The age key (`~/.config/claude-sync`) and the store (`~/.local/state/claude-sync`) are kept, so a reinstall resumes without a new `join`. Logins are kept too: their launchers (`~/.local/bin/claude-<name>`), folders (`~/.claude-<name>`), `~/.config/claude-sync/logins.json` and the `claude` guard (`~/.config/claude-sync/logins.sh`, sourced from `~/.bashrc` and `~/.zshrc`) stay, and work without claude-sync, so a plain `claude` is still refused in the terminal. Nothing runs `login check` while it is uninstalled, so a link Claude Code replaces is not repaired until it is reinstalled. To take a login apart, run `claude-sync login remove <name>` before uninstalling.
 
 ## Tests
 

@@ -1589,7 +1589,9 @@ def cmd_login_migrate(a):
         msg = f"Claude Code is running with {SHARED} (pid {', '.join(map(str, running))})"
         if not a.dry_run:
             raise Abort(f"{msg}: quit it first")
-        print(f"warning: {msg}: a real migrate refuses until it is quit", file=sys.stderr)
+        # On stdout, the same stream as the list, so it is always its first
+        # line: on stderr it could land anywhere in captured output.
+        print(f"warning: {msg}: a real migrate refuses until it is quit")
     moves = [(SHARED / n, ldir / n) for n in sorted(os.listdir(SHARED)) if is_own(n)]
     if (HOME / ".claude.json").exists():
         moves.append((HOME / ".claude.json", ldir / ".claude.json"))
@@ -1716,7 +1718,7 @@ def main():
     p.add_argument("--dry-run", action="store_true",
                    help="list what this cycle would pull and push, and change nothing")
     p.set_defaults(fn=lambda a: (dry_run if a.dry_run else sync)(allow_mass_delete=a.allow_mass_delete))
-    p = sub.add_parser("login", help="several Claude logins sharing ~/.claude (docs/multi-login.md)")
+    p = sub.add_parser("login", help="several Claude logins sharing ~/.claude (README: \"Several logins on one machine\")")
     lsub = p.add_subparsers(dest="login_cmd", required=True)
     q = lsub.add_parser("add", help="make login ~/.claude-NAME and its launcher claude-NAME")
     q.add_argument("name")

@@ -825,6 +825,25 @@ class LoginTest(unittest.TestCase):
         self.login("check")
         self.assertTrue((la / "unknown.json").is_symlink())
 
+    @unittest.skipUnless(sys.platform == "linux", "elsewhere any running claude counts, the real one included")
+    def test_migrate_with_claude_running(self):
+        self.make_single_login()
+        fake = subprocess.Popen(["bash", "-c", "exec -a claude sleep 60"],
+                                env={**self.m.env, "CLAUDE_CONFIG_DIR": str(self.h / ".claude")})
+        try:
+            r = self.login("migrate", "a", "--dry-run")
+            lines = r.stdout.splitlines()
+            self.assertTrue(lines[0].startswith("warning: Claude Code is running"), lines[:2])
+            self.assertIn(str(fake.pid), lines[0])
+            self.assertIn(f"would move {self.h}/.claude/.credentials.json", r.stdout)
+            r = self.login("migrate", "a", ok=False)
+            self.assertIn("quit it first", r.stderr)
+            self.assertTrue((self.h / ".claude/.credentials.json").exists())
+            self.assertFalse((self.h / ".claude-a").exists())
+        finally:
+            fake.kill()
+            fake.wait()
+
     def test_migrate_dry_run_names_unlisted_entries(self):
         self.make_single_login()
         self.m.write("leftover/x", "x\n")
@@ -865,6 +884,24 @@ class LoginTest(unittest.TestCase):
         self.login("remove", "b", "--yes")
         self.assertFalse((self.h / ".claude-b").exists())
         self.assertEqual(self.login("remove", "b", ok=False).returncode, 1)
+
+
+class ReadmeTest(unittest.TestCase):
+    def test_readme_lists_every_own_entry(self):
+        """The README's not-synced rows for working files, per-account files
+        and credentials name exactly the entries in OWN_ENTRIES."""
+        import ast
+        own = None
+        for node in ast.parse(BIN.read_text()).body:
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") == "OWN_ENTRIES":
+                own = set(ast.literal_eval(node.value))
+        self.assertTrue(own)
+        rows = [l for l in (BIN.parent.parent / "README.md").read_text().splitlines()
+                if l.startswith(("| | Claude Code's working files:", "| | Per account:", "| | Credentials"))]
+        self.assertEqual(len(rows), 3, rows)
+        named = {re.sub(r"^~/", "", t.rstrip("/")) for row in rows for t in re.findall(r"`([^`]+)`", row)}
+        named -= {"~/.claude", ".claude", "settings.local.json", "*.conflict-*"}
+        self.assertEqual(named, own)
 
 
 if __name__ == "__main__":
