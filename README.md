@@ -74,6 +74,10 @@ Each machine has its own age key (`~/.config/claude-sync/key.txt`); the store is
 
 Machines refuse to encrypt to recipients they have not locally trusted, so write access to the remote alone cannot add a reader. Revoking a machine means removing its `recipients/*.pub`, re-keying, and rotating anything it could already read (old commits stay decryptable by it).
 
+`key.txt` is the only way to decrypt the store, and it never leaves its machine. While only one machine is approved, losing that machine or its `key.txt` makes the store unreadable, and no machine is left to approve a replacement. Keep a copy of `key.txt` off the machine, or approve a second machine.
+
+Revoking does not cut a machine off at once. Re-keying only stops it reading changes made after the re-key: it keeps the plaintext already in its `~/.claude` and can still decrypt every older commit. Removing its access to the remote (its SSH key, or its account's access to the repo) stops it fetching anything new immediately.
+
 ## Commands
 `init`, `join`, `approve`, `trust`, `sync`, `daemon`, `status`, `install`, `login`.
 
@@ -115,7 +119,7 @@ On a new machine: install claude-sync, `init` or `join` (which fills `~/.claude`
 Every top-level entry of `~/.claude` is on one of three lists, or on none:
 
 - **A login's own entries**, `OWN_ENTRIES` in `bin/claude-sync`: `.credentials.json`, `.claude.json`, `remote/`, `policy-limits.json*`, `remote-settings.json*` (per account: seen in a fresh login), `statsig/`, and Claude Code's working files as listed under "What syncs". Moved by `migrate`, never linked. This list wins over the others.
-- **Never linked**, `_SKIP_LINK` in `bin/claude-sync`: claude-sync's own `.cs-*` temporary files, `*.tmp`, `.DS_Store`, and backups (`*.bak*`: `settings.json.bak-*`, which installers write on every run, and `CLAUDE.md.bak`). Not reported either, so an install does not leave `login check` failing.
+- **Never linked**, `_SKIP_LINK` in `bin/claude-sync`: claude-sync's own `.cs-*` temporary files, `*.tmp`, `.DS_Store`, backups (`*.bak*`: `settings.json.bak-*`, which installers write on every run, and `CLAUDE.md.bak`), and `.claude/`, an empty folder the Claude Code sandbox makes in `~/.claude` when a sandboxed command runs. Not reported either, so an install does not leave `login check` failing.
 - **Shared**, linked into every login: the synced files and folders and the shared folders (`projects/`, `plugins/`, `skills/`, `hooks/`, `plans/`, `bin/`, `dev-mods/`), built in; and every name or `fnmatch` pattern in `~/.claude/login-settings/shared.txt`, one per line, `#` starting a comment. That file is in `login-settings/`, so it syncs: a name classified on one machine is classified on every machine. Package folders go there. `bin/` is built in because installers write to it, as to `skills/` and `hooks/`, so every login on a machine uses the same installs. `dev-mods/` is built in because Claude Code keys it by session id, like the session data in `projects/`: a session resumed from another login finds its mod build folders.
 
 An entry on no list is linked into no login, and `login check` (so `status`) reports it and exits 1 until it is added to `shared.txt` or deleted. A new entry from a Claude Code update or a new package is therefore never shared across accounts without a decision; the cost is that a new package's folder is missing from every login until its name is added. An entry that is per account belongs in `OWN_ENTRIES`, which is a change to claude-sync. A link a login already has is left alone when its name leaves the list.
