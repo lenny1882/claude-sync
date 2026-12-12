@@ -44,7 +44,7 @@ If `~/.claude` itself is locked, the cycle is skipped. Detection is Linux-only: 
 
 As a backstop, a cycle that would delete ≥3 synced files *and* more than half of them is refused, with a desktop notification. If that is really what you want, run `claude-sync sync --allow-mass-delete`.
 
-**fscrypt is not revocation for synced data.** Memory is also written as plaintext into every approved machine's `~/.claude`, and it stays in the store's history, which any holder of `~/.config/claude-sync/key.txt` can decrypt. Locking one machine's memory dir does not revoke that machine's access to it. Options, including a KMS wrapper, are in the design note https://github.com/lenny1882/claude-sync/blob/main/docs/revocation.md.
+**fscrypt is not revocation for synced data.** Memory is also written as plaintext into every approved machine's `~/.claude`, and it stays in the store's history, which any holder of `~/.config/claude-sync/key.txt` can decrypt. Locking one machine's memory dir does not revoke that machine's access to it. The access-control design, including a KMS wrapper, is in the design note https://github.com/lenny1882/claude-sync/blob/main/docs/revocation.md.
 
 **Several logins on one machine:** `~/.claude` holds the shared files and is what syncs; nobody signs in there. Each login is `~/.claude-<name>`, holding its own sign-in and working files and a link to everything else in `~/.claude`, and is started with its launcher `claude-<name>`. `claude-sync login add <name>` makes one; `login migrate <name>` turns a machine's existing single login into one. The commands and which entries are shared are under "Several logins on one machine" below; the design and the reasons for it are in https://github.com/lenny1882/claude-sync/blob/main/docs/multi-login.md.
 
@@ -77,6 +77,8 @@ Machines refuse to encrypt to recipients they have not locally trusted, so write
 `key.txt` is the only way to decrypt the store, and it never leaves its machine. While only one machine is approved, losing that machine or its `key.txt` makes the store unreadable, and no machine is left to approve a replacement. Keep a copy of `key.txt` off the machine, or approve a second machine.
 
 Revoking does not cut a machine off at once. Re-keying only stops it reading changes made after the re-key: it keeps the plaintext already in its `~/.claude` and can still decrypt every older commit. Removing its access to the remote (its SSH key, or its account's access to the repo) stops it fetching anything new immediately.
+
+There is no `revoke` command yet, and a machine revoked by hand stays in every other machine's trusted list, so one that can still push can put its key back. Making revocation complete (a revoke command, KMS-wrapped keys, a remote credential per machine, signed writes) is in https://github.com/lenny1882/claude-sync/blob/main/docs/backlog.md and the design note https://github.com/lenny1882/claude-sync/blob/main/docs/revocation.md.
 
 ## Commands
 `init`, `join`, `approve`, `trust`, `sync`, `daemon`, `status`, `install`, `login`.
