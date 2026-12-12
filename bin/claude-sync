@@ -1111,7 +1111,10 @@ OWN_ENTRIES = [".credentials.json", ".claude.json", "remote",
 # start: a folder a login made first would stay that login's own. Synced files
 # are linked even when missing (Claude Code creates the target through the
 # link); folders cannot be, so they are made empty.
-SHARED_DIRS = INCLUDE_DIRS + ["projects", "plugins", "skills", "hooks", "plans"]
+# bin/ is an install target like skills/ and hooks/; dev-mods/ is Claude
+# Code's per-session mod build folders, keyed by session id like the session
+# data in projects/, so a session resumed from another login finds them.
+SHARED_DIRS = INCLUDE_DIRS + ["projects", "plugins", "skills", "hooks", "plans", "bin", "dev-mods"]
 _SKIP_LINK = [".cs-*", "*.tmp", "*.tmp.*", ".DS_Store"]
 # `claude <these>` still runs with no login chosen: they write to ~/.claude,
 # where installers and plugins belong.

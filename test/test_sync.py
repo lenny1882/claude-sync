@@ -808,6 +808,9 @@ class LoginTest(unittest.TestCase):
         self.assertTrue((la / "pkg-a").is_symlink())
         self.assertTrue((la / "pkg-b").is_symlink())
         self.assertTrue((la / "CLAUDE.md").is_symlink())
+        for d in ("bin", "dev-mods"):  # built in, made empty when missing
+            self.assertTrue((la / d).is_symlink(), d)
+            self.assertTrue((self.h / ".claude" / d).is_dir(), d)
         self.assertFalse(os.path.lexists(la / "unknown.json"))
         self.assertFalse(os.path.lexists(la / "history.jsonl"))  # a login's own wins over the list
         r = self.login("check", ok=False)
