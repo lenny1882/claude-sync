@@ -1537,7 +1537,10 @@ def cmd_login_migrate(a):
         raise Abort("locked (fscrypt) folders inside ~/.claude, unlock them first:\n  " + "\n  ".join(locked))
     running = claude_running(SHARED)
     if running:
-        raise Abort(f"Claude Code is running with {SHARED} (pid {', '.join(map(str, running))}): quit it first")
+        msg = f"Claude Code is running with {SHARED} (pid {', '.join(map(str, running))})"
+        if not a.dry_run:
+            raise Abort(f"{msg}: quit it first")
+        print(f"warning: {msg}: a real migrate refuses until it is quit", file=sys.stderr)
     moves = [(SHARED / n, ldir / n) for n in sorted(os.listdir(SHARED)) if is_own(n)]
     if (HOME / ".claude.json").exists():
         moves.append((HOME / ".claude.json", ldir / ".claude.json"))

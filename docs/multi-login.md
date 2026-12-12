@@ -75,7 +75,7 @@ On a new machine: install claude-sync, `init` or `join` (which fills `~/.claude`
 3. Make `~/.claude-<name>/` and move the login's own entries into it from `~/.claude`, and `~/.claude.json` from `$HOME`. The login keeps its credentials, history and sessions.
 4. Link everything else, as `login add` does, and write the launcher and guard.
 5. Start the service again if it was running. claude-sync's folder is still `~/.claude` and no synced file moved, so the next sync has nothing to do.
-6. `--dry-run` lists each move and link, and does none.
+6. `--dry-run` lists each move and link, and does none. Claude Code running with `~/.claude` does not stop it: it prints a warning naming the PIDs, since the real run would refuse.
 
 **`login check [--dry-run]`**: for every login, link any entry added to `~/.claude` since; re-link a plain file Claude Code left where a link was, when its content is the shared file's; report anything else in the way, a missing or locked login folder, and a login folder less protected than `~/.claude`, and exit 1 if there is any. Rewrite launchers and the guard if they changed, and plugin paths recorded through a login (`~/.claude-<name>/plugins/...` in `installed_plugins.json` and `known_marketplaces.json`) to `~/.claude/plugins/`. Worth running after a Claude Code update, in case a new version replaces links when it saves; `status` runs it too. `--dry-run` reports only.
 
