@@ -47,6 +47,36 @@ The machine layer follows PLAN.md §5 exactly where §5 already decides somethin
 - **Session-text scope.** §5 puts only `projects/`, `history.jsonl`, `paste-cache/` and `file-history/` in the session-text directory. fscrypt allows one policy per directory tree, so `~/.claude` and its subfolders can't carry two keys. The machine layer therefore encrypts **all of `~/.claude`**, plus every `~/.claude-<name>` login folder, which share its policy already. claude-impersonator's PLAN should be updated to match when it adopts the layer.
 - **Enrolment and revocation commands.** These are `claude-machine enrol` and `claude-machine revoke`, which products extend, rather than claude-impersonator's own `enrol`. claude-impersonator's extra revocation step (removing the build machine's signing key from its workflow branch) plugs in the same way as claude-sync's.
 
+## The shared machine-keys doc
+[Machine keys: KMS as a TPM replacement](https://claude.ai/artifact/YUY65iGbPApqS4GHEYuhcj) is the cross-repo design for machine identity and unlocking without a TPM, shared by claude-impersonator, claude-sync and aws-workspace. Where it and this note disagree, the open decisions below say which way it goes. Read on 2026-12-14.
+
+**Agrees with this note:**
+- a separate AWS account, a CA whose key is in KMS, Roles Anywhere, one role per machine, and credentials of at most an hour;
+- shared keys separated by encryption-context conditions;
+- the fscrypt session-text folder unlocked at boot from KMS and re-keyed monthly, retrying while AWS can't be reached;
+- swap that never reaches disk (zram) and `/tmp` in memory.
+
+**Differs, and changes this design (open decisions 2 to 7):**
+1. **Ownership.** The doc has claude-impersonator owning and building the KMS keys, CA, Roles Anywhere, renewal service and alerts. This note has claude-sync building them first, as `claude-machine`.
+2. **Short-lived certificates.**
+   - Certificates last 7 days and are renewed daily with a new private key.
+   - A renewal Lambda signs each one with the CA's KMS key, logs it, and revokes the previous serial through an imported revocation list (`update-crl`, effective at once).
+   - Enrolment then issues a first certificate rather than a long-lived one. A machine off longer than its certificate lasts must be re-enrolled by hand.
+3. **IP lock.** Each machine role may use KMS and the renewal Lambda only from the machine's fixed public IP (`aws:SourceIp`). A machine without a fixed IP, such as a laptop, can't meet that.
+4. **Machine key location.** The doc keeps the certificate and private key on the plain system disk, readable by root only. This note has a mode-600 file under the user's home. The claude-sync daemon runs as the user and needs credentials on each cycle that has work, so a root-only key needs a helper in between.
+5. **Disk encryption already has two kinds on Linux.**
+   - **Rented server:** `/home` is a LUKS partition unlocked through KMS.
+   - **WorkSpace:** only the fscrypt session-text folder is unlocked that way; the rest of the disk is under AWS's volume encryption.
+
+   The machine layer therefore needs a disk interface from the start, with LUKS and fscrypt behind it.
+6. **Recovery passphrase.** The doc keeps a YubiKey-protected recovery passphrase, stored off the machine, for unlocking by hand when KMS can't be reached. This note has no manual way in.
+7. **Alerts.** CloudTrail alerts on a KMS decrypt or a Roles Anywhere `CreateSession` from another IP, or on a decrypt outside a boot or a push.
+
+**What this note adds to the doc:**
+- **Revocation at once.** An imported revocation list stops new sessions only; credentials already issued last up to an hour. Revocation must also deny sessions issued before it (`aws:TokenIssueTime`), as "Revoking a machine" below does.
+- **Expected decrypts.** claude-sync decrypts its store key on every cycle that has work. The alert rule must treat those as expected: alert on IP and encryption context, not on timing.
+- **A seventh key.** `claude-sync-store` is a seventh KMS key, about $1 a month more. claude-sync's per-cycle decrypts add to the doc's estimate of about 10,000 requests a month for 3 machines, possibly past the 20,000 free tier, at $0.03 per 10,000.
+
 ## Pieces
 | Piece | Layer | What it is | Held where | Cut off by revocation through |
 |---|---|---|---|---|
@@ -184,3 +214,14 @@ AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `
 
 ## Open decisions
 1. **Where `claude-machine` lives once claude-impersonator adopts it.** Options: stay here, or move to its own repo that both depend on. Its own repo is recommended once there are two users of it. Until then, this repo, with no imports from claude-sync.
+2. **Build order and ownership.** Does claude-sync build the machine layer first, with the shared doc changed to say so, or wait for claude-impersonator, which the doc names as owner?
+3. **Machines without a fixed IP.** Does claude-sync run on laptops or other machines without a fixed public IP? If so, their roles need another rule than the IP lock. A TPM machine arguably needs none, since its key can't be copied. A machine with neither a TPM nor a fixed IP is the weakest case: allow it, or refuse it.
+4. **Credentials for the user-level daemon.** If the machine key is root-only, as the doc has it, one option is a root-run helper that does only one thing: decrypt the claude-sync store key and pass it over a pipe. Any process running as the user could call it, Claude sessions included, unless the sandbox denies it. Accept that, or choose another way.
+5. **Short-lived certificates in this design.** Adopt the doc's 7-day certificates, daily renewal and renewal Lambda, with `claude-machine enrol` issuing only the first certificate. That also means deciding what happens to a machine left off for longer than a certificate lasts.
+6. **Recovery passphrase.** Add the doc's YubiKey-protected recovery passphrase as a second protector on the fscrypt folder or LUKS volume.
+7. **Disk scope on the WorkSpace.** The doc's WorkSpace has only the session-text folder under fscrypt, but fscrypt can't give `~/.claude` and its subfolders two keys. Should the session-text folder become all of `~/.claude` there too, as this note assumes?
+8. **Shared doc updates.** Add to the doc:
+   - the deny on sessions issued before a revocation;
+   - the expected claude-sync decrypts in the alert rule;
+   - the seventh key.
+

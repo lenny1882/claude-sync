@@ -7,7 +7,15 @@ Everything uses AWS KMS from the start. The machine layer (`claude-machine`: ide
 **Until item 10 ships, revocation does not work.** The manual process the README describes leaves the revoked key trusted on every machine. A machine that can still push can then put its key back in `recipients/`, and everyone encrypts to it again. Anyone who can push can also forge blobs, including `settings.json` permissions and plugin marketplaces.
 
 ## 0. Decisions
-- **Where `claude-machine` lives** once claude-impersonator uses it. This doesn't block anything before item 13.
+The open decisions in [revocation.md](revocation.md). The shared doc "Machine keys: KMS as a TPM replacement", reviewed there, raised most of them.
+- **Where `claude-machine` lives** once claude-impersonator uses it. Blocks item 13.
+- **Build order and ownership:** claude-sync builds the machine layer first, or waits for claude-impersonator. Blocks items 1, 2 and 6 to 8.
+- **Machines without a fixed IP:** whether and how they are allowed under the IP lock. Blocks items 1 and 2.
+- **Daemon credentials:** how the user-level daemon gets credentials when the machine key is root-only. Blocks item 3.
+- **Short-lived certificates:** adopt 7-day certificates with daily renewal through a Lambda. Blocks items 1, 2 and 10.
+- **Recovery passphrase** as a second disk protector. Blocks item 6.
+- **WorkSpace disk scope:** whether the session-text folder is all of `~/.claude` there. Blocks item 6.
+- **Shared doc updates** (deny on older sessions, expected decrypts, seventh key). Blocks item 12.
 
 The design targets Linux. macOS is item 14.
 
