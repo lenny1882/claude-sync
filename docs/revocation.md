@@ -2,7 +2,7 @@
 
 Status: design, not implemented. Work items are in [backlog.md](backlog.md).
 
-claude-sync is designed around AWS KMS from the start. The current mode (an age key per machine in `~/.config/claude-sync/key.txt`) exists only until a store is migrated. It is then removed, so there is one access model to build and test.
+claude-sync uses AWS KMS for access control from the start. The current mode (an age key per machine in `~/.config/claude-sync/key.txt`) exists only until a store is migrated. It is then removed.
 
 ## Goal
 A machine is **fully revoked** when a revocation done from elsewhere, without access to that machine, leaves it in this state:
@@ -12,125 +12,155 @@ A machine is **fully revoked** when a revocation done from elsewhere, without ac
 
 **Limits:** what a machine read while approved can't be withdrawn. A machine that is running and unlocked when revoked keeps what is already in its kernel keyring until it locks or shuts down. A suspected compromise, as opposed to a lost machine, needs a rotation as well (see "Rotation").
 
+## Two layers
+claude-impersonator's PLAN.md §5 designs a machine identity and a set of KMS keys for the same purpose. claude-sync will very likely ship first, so it builds that layer itself, to that specification, rather than waiting for it:
+
+- **The machine layer** is product-neutral. It covers:
+  - the machine identity, enrolment and machine-level revocation;
+  - the CA;
+  - the session-text key and the unlock of `~/.claude` at boot.
+
+  It ships as its own command, `claude-machine`, from this repo for now. claude-impersonator adopts it when it reaches §5, instead of building its own. Nothing in this layer names claude-sync.
+- **The claude-sync layer** is everything only claude-sync needs: the store key, the deploy keys, signed writes, the `revoked/` record and the store's side of revocation. It calls `claude-machine` and is attached to machines as a policy of its own.
+
+### Compatibility contract with claude-impersonator
+The machine layer follows PLAN.md §5 exactly where §5 already decides something, so adopting it changes nothing that is already enrolled:
+- **AWS account.** One AWS account of its own, with one admin role used only through a 1-hour IAM Identity Center session with MFA. Every admin command signs out as its last step and has `--print`, which prints the AWS commands for CloudShell instead of running them.
+- **Machine identity.**
+  - A machine key in the TPM where there is one, otherwise a mode-600 file the sessions are denied reading.
+  - An enrolment id generated once and stored on `/home` beside the key, so it survives a rebuild. The hostname is never used.
+  - A certificate whose subject CN is the enrolment id, signed by a CA whose key is a KMS asymmetric key (the CA certificate is signed by that same key).
+  - IAM Roles Anywhere, giving credentials that last at most 1 hour.
+- **Machine roles.** One IAM role per machine, named by enrolment id. Its trust policy accepts only that CN. Each product attaches its permissions as a separate policy (`claude-sync`, later `claude-impersonator`). The role itself grants nothing.
+- **Keys.** One KMS key per purpose:
+  - each key's policy refuses deletion except by the admin role;
+  - revocation never disables a key;
+  - a wrapped key is stored as `{"wrapper": "kms", "key": <ARN>, "context": {...}, "wrapped": <base64>}`, with one shared wrap/unwrap function that refuses an unknown wrapper.
+- **Session text.**
+  - An fscrypt directory per machine, whose key is a data key under the session-text key with context `purpose=session-text, machine=<id>`.
+  - It is unwrapped at boot by a system unit, before the owner's session.
+  - It is re-keyed monthly.
+  - On a TPM machine that isn't rebuildable, the fscrypt key is derived with HKDF-SHA256 from the data key and a 32-byte secret sealed in the TPM.
+- **Machine revocation.** Remove the CN from the role's trust policy, and add a deny on credentials issued before now (`aws:TokenIssueTime`).
+
+**Where this design departs from §5:**
+- **Session-text scope.** §5 puts only `projects/`, `history.jsonl`, `paste-cache/` and `file-history/` in the session-text directory. fscrypt allows one policy per directory tree, so `~/.claude` and its subfolders can't carry two keys. The machine layer therefore encrypts **all of `~/.claude`**, plus every `~/.claude-<name>` login folder, which share its policy already. claude-impersonator's PLAN should be updated to match when it adopts the layer.
+- **Enrolment and revocation commands.** These are `claude-machine enrol` and `claude-machine revoke`, which products extend, rather than claude-impersonator's own `enrol`. claude-impersonator's extra revocation step (removing the build machine's signing key from its workflow branch) plugs in the same way as claude-sync's.
+
 ## Pieces
-| Piece | What it is | Held where | Cut off by revocation through |
-|---|---|---|---|
-| Machine key | private key behind the machine's certificate | TPM where there is one, else a mode-600 file in `~/.config/claude-sync/` | the role refusing its certificate |
-| Machine role | an IAM role per machine; credentials last at most 1 hour, through IAM Roles Anywhere | AWS | trust policy edit + deny on older sessions |
-| Store key | an age X25519 identity per epoch, which every blob and `salt.age` is encrypted to | wrapped by KMS key `claude-sync-store`, in the store as `keys/store.json` | the role losing `kms:Decrypt` |
-| Disk key | the fscrypt raw key for `~/.claude` (and so every `~/.claude-<name>`, which share its policy) | wrapped by KMS key `claude-sync-disk`, context `machine=<id>`, in `~/.config/claude-sync/disk.json` | the role losing `kms:Decrypt` |
-| Deploy key | SSH key with write access to the store repo | `~/.config/claude-sync/deploy_key` | deleting it from the repo |
-| Signing key | ed25519 key that signs this machine's pushes | `~/.config/claude-sync/signing_key` | `revoked/<name>.json`, which every machine honours |
+| Piece | Layer | What it is | Held where | Cut off by revocation through |
+|---|---|---|---|---|
+| Machine key | machine | private key behind the machine's certificate | TPM, else a mode-600 file on `/home` | the role refusing its CN |
+| CA key | machine | KMS asymmetric key that signs machine certificates | KMS | (not per machine) |
+| Machine role | machine | IAM role per machine, 1-hour credentials | AWS | trust policy edit + deny on older sessions |
+| Session-text key | machine | KMS key wrapping each machine's fscrypt data key, context `machine=<id>` | KMS; wrapped data key on `/home` | the role losing `kms:Decrypt` |
+| Store key | claude-sync | age X25519 identity per epoch; every blob and `salt.age` is encrypted to it | wrapped by KMS key `claude-sync-store`, in the store as `keys/store.json` | the role losing `kms:Decrypt` |
+| Deploy key | claude-sync | SSH key with write access to the store repo | `~/.config/claude-sync/deploy_key` | deleting it from the repo |
+| Signing key | claude-sync | ed25519 key signing this machine's pushes | `~/.config/claude-sync/signing_key` | `revoked/<name>.json`, honoured by every machine |
+
+The machine layer creates two KMS keys, the CA key and the session-text key. claude-sync adds one, `claude-sync-store`, which every machine role may decrypt (through the `claude-sync` policy). None of claude-impersonator's own keys (upload, distribution, records, pipeline state) allows that, so the store key would be new in any case.
 
 ### Why these choices
-- **The store key stays an age identity.** Blobs remain age files, so the sync engine doesn't change. Python's stdlib has no AES, so encrypting each blob under its own KMS data key would add a dependency. One wrapped identity per epoch needs one `kms:Decrypt` per cycle.
-- **Two KMS keys, by purpose.** Every machine decrypts the store key. Each machine may decrypt only its own disk key, which the key policy enforces with the `machine` encryption context. A single key would rest both rules on one condition.
-- **A per-machine signing key, not KMS signing.** Verifying a KMS signature locally needs a crypto library, and calling `kms:Verify` on every cycle costs money and time. `ssh-keygen -Y sign/verify` is already on every machine. After revocation the file is useless, because no machine accepts its signatures.
-- **The machine key is a TPM key or a file; nothing long-lived is an AWS key.** Static IAM access keys can't be tied to the hardware, and a copied one works from anywhere until someone deletes it.
+- **The store key stays an age identity.** Blobs remain age files, so the sync engine doesn't change. Python's stdlib has no AES. One wrapped identity per epoch needs one `kms:Decrypt` per cycle.
+- **A per-machine signing key, not KMS signing.** Verifying a KMS signature locally needs a crypto library, and calling `kms:Verify` on every cycle costs money and time. `ssh-keygen -Y sign/verify` is already on every machine, and after revocation the file is useless because no machine accepts its signatures.
+- **The CA key in KMS.** No CA private key exists anywhere to steal. Certificates are built by a small DER encoder (stdlib only) and signed with `kms:Sign`. AWS Private CA would be simpler but costs far more than everything else here.
 
 ## Flows
 
-### Bootstrap (once, by you, under a 1-hour admin session with MFA)
-`claude-sync aws bootstrap [--print]` creates:
-- the two KMS keys. Their key policies refuse deletion except by the admin role. They allow the machine roles only what is in the table above.
-- the CA used to sign machine certificates (see the open decisions), and the Roles Anywhere trust anchor and profile.
-- `keys/store.json` (epoch 1) in a new store.
-
-It signs out as its last step. `--print` prints the AWS commands instead of running them, so you can do it by hand in CloudShell.
+### Bootstrap (once, admin session)
+1. **Machine layer.** `claude-machine bootstrap [--print]` creates:
+   - the CA key and the self-signed CA certificate;
+   - the Roles Anywhere trust anchor and profile;
+   - the session-text key.
+2. **claude-sync.** `claude-sync aws bootstrap [--print]` creates:
+   - the `claude-sync-store` key;
+   - the `claude-sync` role policy;
+   - `keys/store.json` (epoch 1) in a new store.
 
 ### Adding a machine
-1. **Request.** On the new machine, `claude-sync join <remote> --name <name>` creates:
-   - the machine key and a certificate request;
-   - the deploy key and the signing key;
-   - an enrolment id, used in place of the hostname.
+1. **Request.** On the new machine, `claude-machine request` creates:
+   - the machine key, in the TPM or as a file;
+   - the enrolment id;
+   - a certificate request.
 
-   It writes `<name>.request.json` holding only the public parts. It pushes nothing, since it has no access yet.
-2. **Enrol.** You copy the request to a trusted machine or to CloudShell and run `claude-sync aws enrol <request>` under an admin session. This:
+   It writes `<id>.request.json`, holding only the public parts.
+2. **claude-sync's part of the request.** `claude-sync join <remote> --name <name>` adds the deploy key and signing key to the same request file. It pushes nothing, since it has no access yet.
+3. **Enrol.** On a trusted machine or in CloudShell, run `claude-machine enrol <request>`. It:
    - signs the certificate;
-   - creates the role, whose trust policy accepts only that certificate's subject;
-   - adds the deploy key to the store repo;
-   - commits `signers/<name>.pub`.
+   - creates the role;
+   - runs each product's enrol hook. claude-sync's attaches the `claude-sync` policy, adds the deploy key to the store repo, and commits `signers/<name>.pub`.
 
-   It writes `<name>.enrolment.json` with the certificate.
-3. **Finish.** Back on the new machine, `claude-sync join --finish <enrolment>`:
-   - writes the AWS profile (`credential_process` = `aws_signing_helper` with the certificate and machine key);
-   - checks that it can unwrap the store key;
-   - creates the disk key, encrypts `~/.claude` with it (see below), and runs the first sync.
-4. **Trust.** Every other machine sees the new entry in `signers/` and asks you to trust it once, showing its fingerprint and the admin session that enrolled it. This replaces today's `approve` and `trust`: there is no re-keying, because the new machine reads the same store key.
+   It writes `<id>.enrolment.json`.
+4. **Finish.** On the new machine, `claude-machine finish <enrolment>`:
+   - writes the AWS profile (`credential_process` = `aws_signing_helper`);
+   - creates the session-text data key and moves `~/.claude` and the login folders into an fscrypt directory under it;
+   - installs the boot unit.
 
-### At login
-1. **Unlock.** A user unit, `claude-sync-unlock`, runs first:
-   - it gets credentials for the machine role;
-   - it unwraps the disk key and passes it to `fscrypt unlock --key=/dev/fd/N`;
-   - it drops the key from its own memory.
+   Then `claude-sync join --finish` checks that it can unwrap the store key and runs the first sync.
+5. **Trust.** Every other machine sees the new entry in `signers/` and asks you to trust it once, showing its fingerprint and who enrolled it. Today's `approve` and `trust` go away: there is no re-keying, because the new machine reads the same store key.
 
-   The sync service and the `claude-<name>` launchers start only after it. A launcher started while `~/.claude` is locked says so and exits.
-2. **Offline.** If AWS can't be reached, the unlock retries, and nothing that needs `~/.claude` starts until it succeeds.
+### At boot
+1. **Unlock.** The `claude-machine-unlock` system unit:
+   - gets credentials for the machine role;
+   - unwraps the session-text data key (and, on a TPM machine that isn't rebuildable, derives the fscrypt key with the sealed secret);
+   - unlocks `~/.claude` with `fscrypt unlock --key=/dev/fd/N`;
+   - drops the key.
+2. **Ordering.** Every unit or launcher that needs `~/.claude` waits for it: the claude-sync service and the `claude-<name>` launchers. A launcher started while `~/.claude` is locked says so and exits.
+3. **Offline.** If AWS can't be reached, the unit retries, and everything that needs `~/.claude` waits.
 
 ### Each sync cycle
-1. **Fetch.** Fetch with the deploy key.
-2. **Work check.** If nothing changed remotely or locally, stop here. No KMS call is made, so an idle machine doesn't unwrap the store key.
-3. **Verify.** Check the new commit's `manifest.json` and `manifest.sig`:
+1. **Fetch.** Fetch with the deploy key. If nothing changed remotely or locally, stop here: no KMS call is made.
+2. **Verify.** Check the new commit's `manifest.json` and `manifest.sig`:
    - signed by a trusted signer not listed in `revoked/`;
    - every blob's hash matches;
    - its `seq` is higher than the last one this machine applied.
 
    If any check fails, refuse and notify.
-4. **Unwrap.** Get credentials, `kms:Decrypt` `keys/store.json`, and hold the result in memory.
-5. **Decrypt.** Decrypt and merge as today (`age -d -i /dev/fd/N`). Encrypt local changes to the store key's recipient.
-6. **Push.** Write and sign a new manifest, and push.
-7. **Drop.** Drop the store key.
+3. **Unwrap.** Get credentials and `kms:Decrypt` `keys/store.json`. Hold the result in memory only.
+4. **Decrypt.** Decrypt and merge as today (`age -d -i /dev/fd/N`). Encrypt local changes to the store key's recipient.
+5. **Push.** Sign a new manifest and push.
+6. **Drop.** Drop the store key.
 
-The one-hour credential lifetime is the longest a copied set could be used. It is not how long anything stays unlocked: the store key lives for one cycle, and revocation voids credentials at once (below).
+The one-hour credential lifetime is the longest a copied set could be used. It is not how long anything stays unlocked: the store key lives for one cycle, and revocation voids credentials at once.
 
-### Revoking a machine (from any trusted machine, or CloudShell)
-`claude-sync revoke <name>`, under an admin session:
-1. **AWS access.** Removes the machine's subject from its role's trust policy and attaches a deny on credentials issued before now (`aws:TokenIssueTime`), so credentials it already holds stop at once. If it was enrolled with a CA that publishes revocation lists, it also adds its certificate to the CRL (`ImportCrl`).
-2. **Remote access.** Deletes its deploy key from the store repo.
-3. **Store record.** Commits `revoked/<name>.json`, holding its signing key, deploy key fingerprint, role ARN and certificate serial. Every machine stops accepting its signatures at its next sync and never re-trusts them, even if the key reappears in `signers/`. The entry is keyed by machine and lists every identity it held, so a new kind of identity is added as a field rather than as a new format.
-4. **Checklist.** Prints what it can't do itself: secrets to rotate, and whether `--rotate` is advised.
+### Revoking a machine (admin session)
+`claude-machine revoke <id> [--print]`:
+1. **AWS access.** Removes the CN from the role's trust policy and attaches the deny on older sessions, so the credentials it already holds stop at once.
+2. **Product hooks.** Runs each product's revoke hook. claude-sync's hook:
+   - deletes the machine's deploy key from the store repo;
+   - commits `revoked/<name>.json`, holding the signing key, deploy key fingerprint, role ARN and certificate serial, so every machine stops accepting its signatures at its next sync and never re-trusts them;
+   - prints the secrets checklist.
 
-`--print` prints steps 1 and 2 as commands instead of running them. No blob is re-encrypted: the revoked machine's disk holds only wrapped keys it can no longer unwrap.
+   `claude-sync revoke <name>` is a shortcut that runs the same thing.
+
+No blob is re-encrypted, and no key is disabled.
 
 **After revocation, on the revoked machine:**
-- **Next cycle:** it can't fetch, unwrap or push. If its daemon is still the real one, as on a stolen laptop rather than a hostile one, it sees `AccessDenied`, locks `~/.claude` (`fscrypt lock`) and stops.
-- **Next login or reboot:** the unlock fails, and `~/.claude` and every login folder stay locked for good.
-- **Before either:** whatever is already unlocked stays readable. Short screen-lock timeouts and encrypted swap reduce that window; claude-sync can't.
+- **Next cycle:** it can't fetch, unwrap or push. If its daemon is still the real one, as on a stolen laptop rather than a hostile one, it sees `AccessDenied`, runs `claude-machine lock` and stops.
+- **Next boot:** the unlock fails, and `~/.claude` and every login folder stay locked for good.
+- **Before either:** whatever is already unlocked stays readable.
 
 ### Rotation (suspected compromise)
 `claude-sync revoke <name> --rotate` also does the following:
-- **New store key.** Starts a new epoch: a new store key wrapped as `keys/store.json`, a new salt, and every blob re-encrypted. A compromised machine could have copied the old store key from memory during a cycle.
-- **History.** Squashes the `data` branch to one commit and force-pushes it, so older epochs leave the remote. Every machine treats a last-synced commit that no longer exists as a first sync and merges against an empty base.
+- **New store key.** Starts a new epoch: a new store key, a new salt, and every blob re-encrypted.
+- **History.** Squashes the `data` branch and force-pushes it. Every machine treats a last-synced commit that no longer exists as a first sync and merges against an empty base.
 - **Secrets list.** Lists what to rotate by hand: anything in `auth-recipes/`, and credentials named in memory or `reference/`.
 
-Disk keys need no rotation for this: a revoked machine's disk key is only ever unwrapped by that machine.
+The revoked machine's session-text data key is only ever unwrapped by that machine, so it needs nothing more.
+
+### Monthly re-key (machine layer)
+The boot unit moves `~/.claude` and the login folders to a new data key before unlocking: a new directory, the files copied across, the old one deleted, then renamed into place. Nothing is running yet at that point. A machine overdue for a reboot is reported by `claude-machine status`, and by claude-sync's `status`.
 
 ## Migration from the age-key mode
-1. **Bootstrap.** Run `aws bootstrap` without creating a store.
-2. **Enrol.** Run `aws enrol` for each existing machine (a request from `join --existing`).
+1. **Bootstrap.** Run both bootstraps, without creating a store.
+2. **Enrol.** Enrol each existing machine. Its request comes from `claude-machine request` plus `claude-sync join --existing`. `claude-machine finish` replaces the current fscrypt protector on `~/.claude` with the session-text one, after checking that the new one unlocks.
 3. **Re-key the store.** On one machine, `claude-sync migrate`: create epoch 1, re-encrypt every blob, delete `recipients/`, write the first signed manifest, squash history, and force-push.
-4. **Each machine.** Run `migrate --finish`, which:
-   - checks that it can unwrap;
-   - switches to its deploy key;
-   - adds the KMS-wrapped protector to `~/.claude` and removes the old one, after confirming that the new one unlocks;
-   - deletes `key.txt`.
-5. **Remove the old remote credential.** Remove the store repo's access from the credential every machine shared until now, usually your GitHub account's SSH key or `gh` token. If that credential stays on the machines, deleting a deploy key cuts nothing.
-
-`key.txt` on a machine still decrypts the history that machine already fetched until step 4 deletes it.
+4. **Each machine.** Run `claude-sync migrate --finish`: check that it can unwrap, switch to its deploy key, and delete `key.txt`.
+5. **Remove the old remote credential.** Remove the store repo's access from the credential every machine shared until now (your GitHub account's SSH key or `gh` token).
 
 ## Dependencies added
-AWS CLI v2, `aws_signing_helper` (Roles Anywhere), `fscrypt` (Linux), and `ssh-keygen` from OpenSSH 8.1 or later. The tests run against fake `aws`, `aws_signing_helper` and `fscrypt` commands on `PATH`. The existing root-only loop-mounted ext4 run also covers a real `fscrypt` unlock with a raw key.
+AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `ssh-keygen` from OpenSSH 8.1 or later. The tests use fake `aws`, `aws_signing_helper`, `fscrypt` and `tpm2` commands on `PATH`. The existing root-only loop-mounted ext4 run also covers a real `fscrypt` unlock with a raw key.
 
 ## Open decisions
-1. **CA for machine certificates.**
-   - (a) A KMS asymmetric key, with certificates built by a small DER encoder in claude-sync: no CA private key exists anywhere. This is recommended.
-   - (b) An OpenSSL CA key kept offline.
-   - (c) AWS Private CA, which is simplest but carries a monthly charge far above everything else here.
-
-   An existing Roles Anywhere trust anchor can be named in the config instead, if one already exists.
-2. **macOS.** There is no fscrypt there, so a revoked Mac loses AWS and remote access but keeps the plaintext in `~/.claude`, behind FileVault only. Options:
-   - accept that and document it;
-   - make full revocation Linux-only and refuse KMS mode on macOS.
-3. **Offline at login.** No grace (recommended: a machine without AWS can't open `~/.claude`), or a cached unwrapped disk key for a set period, which is also how long a revocation takes to lock a rebooted machine.
-4. **Machine key on machines without a TPM.** A mode-600 file is the only option there, but sessions must be denied reading it. This needs the sandbox's `denyRead`, which is a per-machine setting claude-sync would write.
-5. **Who may run `revoke`.** Admin session only (recommended), or any trusted machine for steps 3 and 4 with the AWS steps left for later. That second option is faster in an emergency but leaves AWS access open until someone runs them.
+1. **macOS.** claude-impersonator assumes every machine runs Linux, and fscrypt is Linux-only. Removing the age-key mode therefore drops macOS support for claude-sync, unless a Mac keeps a reduced mode: AWS and remote access cut off by revocation, plaintext behind FileVault only.
+2. **Where `claude-machine` lives once claude-impersonator adopts it.** Options: stay here, or move to its own repo that both depend on. Its own repo is recommended once there are two users of it. Until then, this repo, with no imports from claude-sync.
