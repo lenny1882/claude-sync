@@ -27,7 +27,7 @@ claude-impersonator's PLAN.md §5 designs a machine identity and a set of KMS ke
 The machine layer follows PLAN.md §5 exactly where §5 already decides something, so adopting it changes nothing that is already enrolled:
 - **AWS account.** One AWS account of its own, with one admin role used only through a 1-hour IAM Identity Center session with MFA. Every admin command signs out as its last step and has `--print`, which prints the AWS commands for CloudShell instead of running them.
 - **Machine identity.**
-  - A machine key in the TPM where there is one, otherwise a mode-600 file the sessions are denied reading.
+  - A machine key held as the shared doc ranks it ("Where the machine key lives"): in the TPM; else a file on a machine with a static IP, under the IP lock; else a YubiKey (PIV) whose PIN is entered at boot. A file on a machine without a static IP is not enrolled.
   - An enrolment id generated once and stored in `~/.config/claude-machine/` beside the key, so it survives a rebuild that keeps the home volume. The hostname is never used.
   - A certificate whose subject CN is the enrolment id, signed by a CA whose key is a KMS asymmetric key (the CA certificate is signed by that same key).
   - IAM Roles Anywhere, giving credentials that last at most 1 hour.
@@ -62,8 +62,13 @@ The machine layer follows PLAN.md §5 exactly where §5 already decides somethin
    - Certificates last 7 days and are renewed daily with a new private key.
    - A renewal Lambda signs each one with the CA's KMS key, logs it, and revokes the previous serial through an imported revocation list (`update-crl`, effective at once).
    - Enrolment then issues a first certificate rather than a long-lived one. A machine off longer than its certificate lasts must be re-enrolled by hand.
-3. **IP lock.** Each machine role may use KMS and the renewal Lambda only from the machine's fixed public IP (`aws:SourceIp`). A machine without a fixed IP, such as a laptop, can't meet that.
-4. **Machine key location.** The doc keeps the certificate and private key on the plain system disk, readable by root only. This note has a mode-600 file under the user's home. The claude-sync daemon runs as the user and needs credentials on each cycle that has work, so a root-only key needs a helper in between.
+3. **IP lock and where the key lives.** Each machine role whose key is a file may use KMS and the renewal Lambda only from the machine's fixed public IP (`aws:SourceIp`). The doc ranks key locations as follows:
+   1. **TPM**, any machine, laptops included. The IP lock adds little there, since malware on the machine calls AWS from the same IP.
+   2. **A file, with a static IP**, under the IP lock: the WorkSpace, a rented server.
+   3. **A YubiKey (PIV)**, its PIN entered once per boot, for a laptop without a TPM. Such a machine doesn't boot unattended.
+
+   A file on a machine without a static IP is not enrolled. Credentials are exchanged hourly, and each exchange signs with the key.
+4. **Machine key location.** The doc keeps a file key and its certificate on the plain system disk, readable by root only. A TPM key or a YubiKey key isn't a readable file at all. Either way, claude-sync's daemon runs as the user and can't use the key itself, so something has to stand in between (decision 4).
 5. **Disk encryption already has two kinds on Linux.**
    - **Rented server:** `/home` is a LUKS partition unlocked through KMS.
    - **WorkSpace:** only the fscrypt session-text folder is unlocked that way; the rest of the disk is under AWS's volume encryption.
@@ -80,7 +85,7 @@ The machine layer follows PLAN.md §5 exactly where §5 already decides somethin
 ## Pieces
 | Piece | Layer | What it is | Held where | Cut off by revocation through |
 |---|---|---|---|---|
-| Machine key | machine | private key behind the machine's certificate | TPM, else a mode-600 file in `~/.config/claude-machine/` | the role refusing its CN |
+| Machine key | machine | private key behind the machine's certificate | TPM; else a root-only file on a static-IP machine; else a YubiKey (PIV) | the role refusing its CN |
 | CA key | machine | KMS asymmetric key that signs machine certificates | KMS | (not per machine) |
 | Machine role | machine | IAM role per machine, 1-hour credentials | AWS | trust policy edit + deny on older sessions |
 | Session-text key | machine | KMS key wrapping each machine's fscrypt data key, context `machine=<id>` | KMS; wrapped data key in `~/.config/claude-machine/` | the role losing `kms:Decrypt` |
@@ -109,7 +114,7 @@ The machine layer creates two KMS keys, the CA key and the session-text key. cla
 
 ### Adding a machine
 1. **Request.** On the new machine, `claude-machine request` creates:
-   - the machine key, in the TPM or as a file;
+   - the machine key: in the TPM, as a root-only file (static-IP machines only), or on a YubiKey;
    - the enrolment id;
    - a certificate request.
 
@@ -200,7 +205,7 @@ Linux machines enrolled before macOS arrives are unaffected.
 
 **What a Mac needs:**
 - **Disk:** an encrypted APFS disk image mounted at `~/.claude` in place of fscrypt. Its passphrase is the session-text data key, given to `hdiutil attach` on stdin. Lock is unmount. The login folders live inside the image. The fscrypt calls in `claude-machine` move behind a small interface at that point; nothing outside `claude-machine` changes.
-- **Machine key:** a Keychain key, ideally in the Secure Enclave, as a further kind alongside TPM and file. Check first that `aws_signing_helper` can use a Secure Enclave key.
+- **Machine key:** a Mac has no TPM, so under the doc's ranking it uses a YubiKey (rank 3), or a file if it has a static IP. A Secure Enclave key would be a further kind the doc doesn't rank yet. Check first that `aws_signing_helper` can use one.
 - **Locked check:** in claude-sync and the `claude-<name>` launchers, refuse when `~/.claude` is an unmounted mount point. Otherwise an empty folder reads as every file deleted. This goes beside the existing fscrypt check.
 - **Boot job:** a launchd job for the unlock, through the installer's existing systemd/launchd branch.
 - **Tests:** CI runs on a macOS runner.
@@ -215,9 +220,23 @@ AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `
 ## Open decisions
 1. **Where `claude-machine` lives once claude-impersonator adopts it.** Options: stay here, or move to its own repo that both depend on. Its own repo is recommended once there are two users of it. Until then, this repo, with no imports from claude-sync.
 2. **Build order and ownership.** Does claude-sync build the machine layer first, with the shared doc changed to say so, or wait for claude-impersonator, which the doc names as owner?
-3. **Machines without a fixed IP.** Does claude-sync run on laptops or other machines without a fixed public IP? If so, their roles need another rule than the IP lock. A TPM machine arguably needs none, since its key can't be copied. A machine with neither a TPM nor a fixed IP is the weakest case: allow it, or refuse it.
-4. **Credentials for the user-level daemon.** If the machine key is root-only, as the doc has it, one option is a root-run helper that does only one thing: decrypt the claude-sync store key and pass it over a pipe. Any process running as the user could call it, Claude sessions included, unless the sandbox denies it. Accept that, or choose another way.
-5. **Short-lived certificates in this design.** Adopt the doc's 7-day certificates, daily renewal and renewal Lambda, with `claude-machine enrol` issuing only the first certificate. That also means deciding what happens to a machine left off for longer than a certificate lasts.
+3. **Machines without a fixed IP.** *Settled by the shared doc's key ranking (2026-12-14):*
+   - a laptop uses its TPM with no IP lock, or a YubiKey with its PIN at boot;
+   - a file key needs a static IP;
+   - a file without one is refused at enrolment.
+
+   Left open: `aws_signing_helper`'s PKCS#11 support for a YubiKey isn't checked.
+4. **Credentials for the user-level daemon.** No key kind is usable by the user's processes directly:
+   - a root-only file;
+   - a TPM key;
+   - a YubiKey, whose PIN is entered once per boot and must then be held by one long-running process.
+
+   The likely shape is one credential broker per machine, run by the system. It does the hourly exchange and serves credentials, or narrower operations, to the user's tools: claude-sync's daemon, and later claude-impersonator's hooks and timers. Still to decide:
+   - whether it serves whole credentials, or only named operations, such as "decrypt the claude-sync store key";
+   - how it refuses Claude sessions running as the same user (for example a socket the sandbox denies).
+5. **Short-lived certificates in this design.** Adopt the doc's 7-day certificates, daily renewal and renewal Lambda, with `claude-machine enrol` issuing only the first certificate. That also means deciding:
+   - what happens to a machine left off for longer than a certificate lasts;
+   - how a YubiKey gets the new private key that daily renewal calls for: generating one on the device needs its PIV management key on the machine. The alternatives are keeping the YubiKey's key and renewing only the certificate, or a longer interval for YubiKey machines.
 6. **Recovery passphrase.** Add the doc's YubiKey-protected recovery passphrase as a second protector on the fscrypt folder or LUKS volume.
 7. **Disk scope on the WorkSpace.** The doc's WorkSpace has only the session-text folder under fscrypt, but fscrypt can't give `~/.claude` and its subfolders two keys. Should the session-text folder become all of `~/.claude` there too, as this note assumes?
 8. **Shared doc updates.** Add to the doc:

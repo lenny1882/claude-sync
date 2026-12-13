@@ -10,9 +10,9 @@ Everything uses AWS KMS from the start. The machine layer (`claude-machine`: ide
 The open decisions in [revocation.md](revocation.md). The shared doc "Machine keys: KMS as a TPM replacement", reviewed there, raised most of them.
 - **Where `claude-machine` lives** once claude-impersonator uses it. Blocks item 13.
 - **Build order and ownership:** claude-sync builds the machine layer first, or waits for claude-impersonator. Blocks items 1, 2 and 6 to 8.
-- **Machines without a fixed IP:** whether and how they are allowed under the IP lock. Blocks items 1 and 2.
-- **Daemon credentials:** how the user-level daemon gets credentials when the machine key is root-only. Blocks item 3.
-- **Short-lived certificates:** adopt 7-day certificates with daily renewal through a Lambda. Blocks items 1, 2 and 10.
+- **Machines without a fixed IP:** settled by the shared doc's key ranking (TPM; file with static IP; YubiKey). Still to check: `aws_signing_helper` with a YubiKey over PKCS#11.
+- **Daemon credentials:** likely a per-machine credential broker run by the system. Decide what it serves and how it refuses Claude sessions. Blocks items 2 and 3.
+- **Short-lived certificates:** adopt 7-day certificates with daily renewal through a Lambda, including machines left off and YubiKey key rotation. Blocks items 1, 2 and 10.
 - **Recovery passphrase** as a second disk protector. Blocks item 6.
 - **WorkSpace disk scope:** whether the session-text folder is all of `~/.claude` there. Blocks item 6.
 - **Shared doc updates** (deny on older sessions, expected decrypts, seventh key). Blocks item 12.
@@ -34,7 +34,7 @@ Tests, with a fake `aws`:
 - `--print` matches what a real run calls.
 
 ### 2. [machine] Enrolment
-- `claude-machine request` creates the machine key (TPM via `tpm2-tools`, else a mode-600 file in `~/.config/claude-machine/`), the enrolment id stored beside the key, and a certificate request.
+- `claude-machine request` creates the machine key, in the shared doc's order: TPM (via `tpm2-tools`); else a root-only file, on a machine with a static IP only; else a YubiKey (PIV). It refuses a file key without a static IP. It also creates the enrolment id and a certificate request.
 - `claude-machine enrol <request>` (admin) signs the certificate (CN = enrolment id) and creates the role named by the id, whose trust policy accepts only that CN and which grants nothing itself. It then runs the product enrol hooks named in the request.
 - `claude-machine finish <enrolment>` writes the AWS profile (`credential_process` = `aws_signing_helper`).
 - `claude-machine status` shows whether credentials can be had.
