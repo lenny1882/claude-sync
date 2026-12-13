@@ -236,10 +236,10 @@ AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `
    - how it refuses Claude sessions running as the same user (for example a socket the sandbox denies).
 5. **Short-lived certificates in this design.** Adopt the doc's 7-day certificates, daily renewal and renewal Lambda, with `claude-machine enrol` issuing only the first certificate. That also means deciding:
    - what happens to a machine left off for longer than a certificate lasts;
-   - how a YubiKey gets the new private key that daily renewal calls for: generating one on the device needs its PIV management key on the machine. The alternatives are keeping the YubiKey's key and renewing only the certificate, or a longer interval for YubiKey machines.
-6. **Recovery passphrase.** Add the doc's YubiKey-protected recovery passphrase as a second protector on the fscrypt folder or LUKS volume.
+   - how a YubiKey gets the new private key that daily renewal calls for: generating one on the device needs its PIV management key on the machine. The alternatives are keeping the YubiKey's key and renewing only the certificate, or a longer interval for YubiKey machines. claude-impersonator's PLAN.md now takes the first: a TPM or hardware key is renewed with the same key and its certificate lasts longer, with the lifetime still open (§5, §8.6).
+6. **Recovery passphrase.** Add the doc's YubiKey-protected recovery passphrase as a second protector on the fscrypt folder or LUKS volume. claude-impersonator's PLAN.md §8.6 rejects it for session text, because a passphrase protector leaves something on disk that survives revocation. How a laptop that boots offline starts Claude Code is open there too.
 7. **Disk scope on the WorkSpace.** The doc's WorkSpace has only the session-text folder under fscrypt, but fscrypt can't give `~/.claude` and its subfolders two keys. Should the session-text folder become all of `~/.claude` there too, as this note assumes?
-8. **Shared doc updates.** Add to the doc:
+8. **Shared doc updates.** The seventh key is now in the doc's "KMS keys" section (2026-12-14). The deny on older sessions is already in claude-impersonator's PLAN.md §5 ("Revoking a machine"), but not in the doc. claude-impersonator's §8.6 lists the alert proposal and the session-text scope as open. Still to add to the doc:
    - the deny on sessions issued before a revocation;
    - the expected claude-sync decrypts in the alert rule;
    - the seventh key.
