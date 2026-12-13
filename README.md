@@ -78,7 +78,7 @@ Machines refuse to encrypt to recipients they have not locally trusted, so write
 
 Revoking does not cut a machine off at once. Re-keying only stops it reading changes made after the re-key: it keeps the plaintext already in its `~/.claude` and can still decrypt every older commit. Removing its access to the remote (its SSH key, or its account's access to the repo) stops it fetching anything new immediately.
 
-There is no `revoke` command yet, and a machine revoked by hand stays in every other machine's trusted list, so one that can still push can put its key back. Making revocation complete (a revoke command, KMS-wrapped keys, a remote credential per machine, signed writes) is in https://github.com/lenny1882/claude-sync/blob/main/docs/backlog.md and the design note https://github.com/lenny1882/claude-sync/blob/main/docs/revocation.md.
+There is no `revoke` command yet, and a machine revoked by hand stays in every other machine's trusted list, so one that can still push can put its key back. claude-sync is moving to AWS KMS for access control, with a `revoke` that cuts a machine off from elsewhere: see https://github.com/lenny1882/claude-sync/blob/main/docs/backlog.md and the design https://github.com/lenny1882/claude-sync/blob/main/docs/revocation.md.
 
 ## Commands
 `init`, `join`, `approve`, `trust`, `sync`, `daemon`, `status`, `install`, `login`.

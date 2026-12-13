@@ -1,61 +1,111 @@
 # Backlog
 
-Ordered by priority. Each item says what is wrong today, what done looks like, and where the design is.
+Ordered by dependency. Everything is built for AWS KMS from the start (design: [revocation.md](revocation.md)). The current age-key mode is kept only until stores are migrated (item 8), then removed.
 
-## 1. `claude-sync revoke <name>`
+**Until item 9 ships, revocation does not work.** The manual process the README describes leaves the revoked key trusted on every machine. A machine that can still push can then put its key back in `recipients/`, and everyone encrypts to it again. Anyone who can push can also forge blobs, including `settings.json` permissions and plugin marketplaces. Neither is fixed in the age mode, which is going away; the fix is items 1 to 9.
 
-**Today** there is no revoke command. The README describes a manual process: remove `recipients/<name>.pub`, re-key, and rotate secrets. That process leaves holes that the code does not close:
+## 0. Decisions (blocking)
+The open decisions in [revocation.md](revocation.md):
+- the CA (blocks 2);
+- macOS scope (blocks 6);
+- offline policy (blocks 6);
+- the machine key without a TPM (blocks 2);
+- who may revoke (blocks 9).
 
-- **A revoked key stays trusted.** `cfg["trusted"]` only ever grows. When a key's `.pub` is removed from `recipients/`, every machine still has it in `trusted`. So a revoked machine that can still push only has to put its `.pub` back, and every machine encrypts to it again without a prompt (`check_trust` passes, and `enc` encrypts to whatever is in `recipients/`).
-- **The name salt is not rotated.** The revoked machine keeps `salt.age`'s HMAC key, so it can still map blob names to paths.
-- **Nothing records the revocation in the store.** Machines that were offline when the revocation happened never learn of it.
+## Foundations
 
-**Done when:**
-- `revoke <name>` refuses to revoke this machine, shows the key, and asks for confirmation (`--yes` to skip).
-- It moves `recipients/<name>.pub` to `revoked/<name>.pub`, writes a new salt, and re-encrypts every blob under the new names for the remaining recipients. All of this is one commit.
-- Every machine removes any key listed in `revoked/` from its `trusted` on its next sync. It refuses to encrypt to that key even if the key reappears in `recipients/` or `pending/`, and it notifies the user once. A key is never un-revoked automatically: re-admitting a machine means a fresh `join` with a new key.
-- `status` lists revoked machines.
-- The command ends by printing the checklist it cannot do itself: cut the machine's access to the remote (item 2), rotate anything it could read (`auth-recipes/`, secrets mentioned in memory or `reference/`), and a reminder that the plaintext already in its `~/.claude` and the history it already fetched are out of reach.
-- `--rewrite-history` (optional) squashes the `data` branch to one commit and force-pushes it, so the remote stops serving old ciphertext. This also needs sync to handle a `base` commit that no longer exists: treat it as a first sync and merge against an empty base.
-- Tests in `test/test_sync.py` (three simulated machines) cover these cases:
-  - the revoked machine cannot decrypt commits made after the revoke;
-  - its `.pub` pushed back to `recipients/` is refused by the others;
-  - a machine that was offline during the revoke drops the key on its next sync;
-  - the salt changes.
+### 1. AWS bootstrap
+`claude-sync aws bootstrap [--print]` runs under a 1-hour admin session with MFA and signs out when it's done. It creates:
+- KMS keys `claude-sync-store` and `claude-sync-disk`, with key policies that refuse deletion except by the admin role;
+- the CA;
+- the Roles Anywhere trust anchor and profile.
 
-This item is worth doing without AWS: it fixes real bugs. It is still not full revocation, for the reasons in [revocation.md](revocation.md).
+`--print` prints the AWS commands instead. Tests use a fake `aws`.
 
-## 2. Access controls so a revoked machine is fully revoked
+### 2. Machine identity and enrolment
+- `join` creates the machine key (TPM, or a file), the certificate request, the deploy key, the signing key and the enrolment id, and writes the request file.
+- `aws enrol <request>` (admin) signs the certificate, creates the machine role, adds the deploy key to the store repo, and commits `signers/<name>.pub`.
+- `join --finish` writes the AWS profile through `aws_signing_helper`.
+- `status` shows whether this machine can get credentials.
 
-**Today** a revoked machine keeps:
-- its `key.txt`, which decrypts every commit up to the revoke;
-- the plaintext in its `~/.claude`;
-- whatever git credential it pushes with. That is usually the owner's own GitHub account, so it cannot be cut off without cutting off every machine.
+This replaces `approve` and `trust` for adding machines.
 
-Also, push access alone lets anyone forge blobs, including `settings.json` permissions and plugin marketplaces (see item 3).
+### 3. Store key in KMS
+- `keys/store.json` holds the wrapped store key, with an epoch number. `init` creates epoch 1.
+- Each cycle unwraps it only when there is work to do, and passes it to `age` through `/dev/fd`. Nothing is written to disk.
+- `recipients/` and `key.txt` go away in KMS mode.
 
-**Goal:** do what claude-impersonator does for its machines (PLAN.md §5, "Revocation is complete"). A machine is revoked from elsewhere, without access to it. After that, nothing on its disk decrypts and nothing it can reach accepts its writes. Revoking one machine leaves the others working without re-keying.
+Tests:
+- an unwrap failure aborts the cycle without changing anything;
+- the key is never written to a file.
 
-**Done when** (design and open decisions in [revocation.md](revocation.md)):
-- claude-sync uses claude-impersonator's machine identity: its enrolment, its IAM Roles Anywhere certificate and per-machine role, and its one-hour credentials. One enrolment and one revocation then cover both tools.
-- The age identity that decrypts the store is stored only KMS-wrapped. It is unwrapped for each sync cycle into memory and passed to `age` through a pipe, never a file. `key.txt` is gone.
-- Each machine reaches the remote with a credential of its own, which revocation removes.
-- Synced plaintext on disk is inside a KMS-unlocked fscrypt directory. claude-impersonator's session-text directory already covers `projects/` (memory). The rest is an open decision.
-- The no-AWS mode (age recipients, item 1) stays for anyone without an AWS account.
+### 4. Per-machine remote access
+- Push and fetch with the machine's deploy key (`GIT_SSH_COMMAND`). The remote must be an SSH URL.
+- `status` warns if the store repo can also be reached through another credential on the machine, such as your GitHub account's SSH key or a `gh` token.
 
-## 3. Authenticated writes
+### 5. Signed writes
+- Each push carries `manifest.json` (blob names, hashes, `seq`, parent) and `manifest.sig` (`ssh-keygen -Y sign -n claude-sync`).
+- Sync applies only manifests signed by a trusted signer not in `revoked/`, with matching blobs and a higher `seq`.
+- A new signer needs one local confirmation on each machine, which shows its fingerprint and who enrolled it. There is no `--yes`.
 
-**Today** age gives confidentiality only. The recipients' public keys are in the store, so anyone who can push can write a blob that every machine decrypts and applies. That includes:
-- `CLAUDE.md` and `rules/` (instructions to Claude);
-- `settings.json`'s `permissions`;
-- `extraKnownMarketplaces` plus `enabledPlugins` with a GitHub source, which makes every machine download and run a plugin and its hooks.
+Tests:
+- a forged blob, a forged deletion, a replayed older manifest and an unknown signer are each refused.
 
-Pushes can also delete files below the mass-deletion backstop's threshold, and a new `pending/` or `recipients/` entry stops every machine's sync until someone acts.
+### 6. Disk key and unlock
+- `join --finish` creates a raw fscrypt key, wraps it under `claude-sync-disk` with context `machine=<id>`, and adds it as a protector on `~/.claude`. Login folders share that policy already.
+- The `claude-sync-unlock` user unit unwraps it at login and unlocks. The sync service and the `claude-<name>` launchers wait for it.
+- `claude-sync lock` locks the folders.
 
-**Done when:** every blob carries a signature by its writing machine, and sync applies only blobs signed by a machine in the current signer set. Changes to that set need the same local `trust` as recipients do today, and revoked signers are never accepted again. Design in [revocation.md](revocation.md), "Integrity".
+Linux only, subject to the macOS decision. Tests use a fake `fscrypt`, plus a real one in the root ext4 run.
 
-## 4. `trust` shows who approved a key
+### 7. Revocation record
+`revoked/<name>.json` lists the revoked machine's signing key, deploy key fingerprint, role ARN and certificate serial. Every machine reads it on each sync:
+- it never accepts those signatures again;
+- it shows the entry in `status`.
 
-**Today** `trust --yes`, as the README tells new machines to run it, accepts every new recipient without showing which machine approved it. One compromised approved machine can therefore approve an attacker's key, and everyone else trusts it.
+Built before item 9 so that item 5's checks honour revocation from the start.
 
-**Done when:** `trust` shows each key's fingerprint and the approving machine (signed, once item 3 is done), and asks once per key. The README no longer tells users to pass `--yes`.
+### 8. Migration from the age-key mode
+- `join --existing` makes a request file from an already-joined machine.
+- `migrate` (one machine) moves the store to epoch 1, writes the first signed manifest, squashes history and force-pushes.
+- `migrate --finish` (each machine) switches to its deploy key, replaces the fscrypt protector after checking that the new one unlocks, and deletes `key.txt`.
+
+After every store is migrated, delete the age-key mode: `approve`, `trust`, `recipients/`, `key.txt`. The README's upgrade notes list the steps.
+
+Sync must treat a last-synced commit that no longer exists as a first sync (this is also needed by item 10).
+
+## Revoke
+
+### 9. `claude-sync revoke <name> [--print]`
+Run under an admin session:
+- remove the machine from its role's trust policy, and deny credentials issued before now;
+- add its certificate to the CRL where the CA has one;
+- delete its deploy key;
+- commit `revoked/<name>.json`;
+- print the secrets checklist.
+
+No blob is re-encrypted. Refuses to revoke this machine. `--print` gives the AWS and GitHub steps as commands.
+
+Also, a daemon whose credentials are refused with `AccessDenied` runs `claude-sync lock` and stops. That only helps a lost machine, not a hostile one.
+
+Tests, with fake `aws` and `fscrypt`:
+- the revoked machine's next cycle can't unwrap;
+- its pushes are refused by the others;
+- its unlock fails;
+- the other machines carry on unchanged.
+
+### 10. `revoke --rotate`
+For a suspected compromise:
+- a new store key epoch and a new salt, with every blob re-encrypted;
+- history squashed and force-pushed;
+- a list of the secrets to rotate by hand.
+
+Tests: a machine holding the old store key can decrypt nothing pushed after the rotation.
+
+## Later
+
+### 11. `claude-sync audit`
+Lists `kms:Decrypt` calls per machine role from CloudTrail, with the last unwrap of each machine. Shows whether a revoked machine tried, or managed, to unwrap anything after revocation.
+
+### 12. Disk key re-key
+Periodically move `~/.claude` to a new fscrypt key: a new directory, the files copied across, the old one deleted. A disk key unwrapped and copied while the machine was trusted then stops working. This needs Claude Code stopped, so it runs at login, before the launchers start.
