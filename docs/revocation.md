@@ -2,7 +2,7 @@
 
 Status: design, not implemented. Work items are in [backlog.md](backlog.md).
 
-claude-sync uses AWS KMS for access control from the start. The current mode (an age key per machine in `~/.config/claude-sync/key.txt`) exists only until a store is migrated. It is then removed.
+claude-sync uses AWS KMS for access control from the start. The design targets Linux; macOS is added later as described under "macOS (later)". The current mode (an age key per machine in `~/.config/claude-sync/key.txt`) exists only until a store is migrated. It is then removed.
 
 ## Goal
 A machine is **fully revoked** when a revocation done from elsewhere, without access to that machine, leaves it in this state:
@@ -28,7 +28,7 @@ The machine layer follows PLAN.md §5 exactly where §5 already decides somethin
 - **AWS account.** One AWS account of its own, with one admin role used only through a 1-hour IAM Identity Center session with MFA. Every admin command signs out as its last step and has `--print`, which prints the AWS commands for CloudShell instead of running them.
 - **Machine identity.**
   - A machine key in the TPM where there is one, otherwise a mode-600 file the sessions are denied reading.
-  - An enrolment id generated once and stored on `/home` beside the key, so it survives a rebuild. The hostname is never used.
+  - An enrolment id generated once and stored in `~/.config/claude-machine/` beside the key, so it survives a rebuild that keeps the home volume. The hostname is never used.
   - A certificate whose subject CN is the enrolment id, signed by a CA whose key is a KMS asymmetric key (the CA certificate is signed by that same key).
   - IAM Roles Anywhere, giving credentials that last at most 1 hour.
 - **Machine roles.** One IAM role per machine, named by enrolment id. Its trust policy accepts only that CN. Each product attaches its permissions as a separate policy (`claude-sync`, later `claude-impersonator`). The role itself grants nothing.
@@ -50,10 +50,10 @@ The machine layer follows PLAN.md §5 exactly where §5 already decides somethin
 ## Pieces
 | Piece | Layer | What it is | Held where | Cut off by revocation through |
 |---|---|---|---|---|
-| Machine key | machine | private key behind the machine's certificate | TPM, else a mode-600 file on `/home` | the role refusing its CN |
+| Machine key | machine | private key behind the machine's certificate | TPM, else a mode-600 file in `~/.config/claude-machine/` | the role refusing its CN |
 | CA key | machine | KMS asymmetric key that signs machine certificates | KMS | (not per machine) |
 | Machine role | machine | IAM role per machine, 1-hour credentials | AWS | trust policy edit + deny on older sessions |
-| Session-text key | machine | KMS key wrapping each machine's fscrypt data key, context `machine=<id>` | KMS; wrapped data key on `/home` | the role losing `kms:Decrypt` |
+| Session-text key | machine | KMS key wrapping each machine's fscrypt data key, context `machine=<id>` | KMS; wrapped data key in `~/.config/claude-machine/` | the role losing `kms:Decrypt` |
 | Store key | claude-sync | age X25519 identity per epoch; every blob and `salt.age` is encrypted to it | wrapped by KMS key `claude-sync-store`, in the store as `keys/store.json` | the role losing `kms:Decrypt` |
 | Deploy key | claude-sync | SSH key with write access to the store repo | `~/.config/claude-sync/deploy_key` | deleting it from the repo |
 | Signing key | claude-sync | ed25519 key signing this machine's pushes | `~/.config/claude-sync/signing_key` | `revoked/<name>.json`, honoured by every machine |
@@ -158,9 +158,29 @@ The boot unit moves `~/.claude` and the login folders to a new data key before u
 4. **Each machine.** Run `claude-sync migrate --finish`: check that it can unwrap, switch to its deploy key, and delete `key.txt`.
 5. **Remove the old remote credential.** Remove the store repo's access from the credential every machine shared until now (your GitHub account's SSH key or `gh` token).
 
+## macOS (later)
+The design is built for Linux only. macOS can be added later without changing what is built first.
+
+**Already platform-neutral**, so a Mac uses them unchanged:
+- enrolment, certificates, machine roles and credentials;
+- the KMS keys and the wrapped-key format;
+- the store key, deploy keys, signed writes, `revoked/` and rotation.
+
+Linux machines enrolled before macOS arrives are unaffected.
+
+**What a Mac needs:**
+- **Disk:** an encrypted APFS disk image mounted at `~/.claude` in place of fscrypt. Its passphrase is the session-text data key, given to `hdiutil attach` on stdin. Lock is unmount. The login folders live inside the image. The fscrypt calls in `claude-machine` move behind a small interface at that point; nothing outside `claude-machine` changes.
+- **Machine key:** a Keychain key, ideally in the Secure Enclave, as a further kind alongside TPM and file. Check first that `aws_signing_helper` can use a Secure Enclave key.
+- **Locked check:** in claude-sync and the `claude-<name>` launchers, refuse when `~/.claude` is an unmounted mount point. Otherwise an empty folder reads as every file deleted. This goes beside the existing fscrypt check.
+- **Boot job:** a launchd job for the unlock, through the installer's existing systemd/launchd branch.
+- **Tests:** CI runs on a macOS runner.
+
+**Not on a Mac:**
+- the TPM binding (a Mac counts as a machine without a TPM);
+- the per-folder locked handling, since the image is mounted or not as a whole.
+
 ## Dependencies added
 AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `ssh-keygen` from OpenSSH 8.1 or later. The tests use fake `aws`, `aws_signing_helper`, `fscrypt` and `tpm2` commands on `PATH`. The existing root-only loop-mounted ext4 run also covers a real `fscrypt` unlock with a raw key.
 
 ## Open decisions
-1. **macOS.** claude-impersonator assumes every machine runs Linux, and fscrypt is Linux-only. Removing the age-key mode therefore drops macOS support for claude-sync, unless a Mac keeps a reduced mode: AWS and remote access cut off by revocation, plaintext behind FileVault only.
-2. **Where `claude-machine` lives once claude-impersonator adopts it.** Options: stay here, or move to its own repo that both depend on. Its own repo is recommended once there are two users of it. Until then, this repo, with no imports from claude-sync.
+1. **Where `claude-machine` lives once claude-impersonator adopts it.** Options: stay here, or move to its own repo that both depend on. Its own repo is recommended once there are two users of it. Until then, this repo, with no imports from claude-sync.

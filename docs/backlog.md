@@ -7,10 +7,9 @@ Everything uses AWS KMS from the start. The machine layer (`claude-machine`: ide
 **Until item 10 ships, revocation does not work.** The manual process the README describes leaves the revoked key trusted on every machine. A machine that can still push can then put its key back in `recipients/`, and everyone encrypts to it again. Anyone who can push can also forge blobs, including `settings.json` permissions and plugin marketplaces.
 
 ## 0. Decisions
-- **macOS:** drop it, or keep a reduced mode (revocation cuts off AWS and the remote, but the plaintext stays behind FileVault).
-- **Where `claude-machine` lives** once claude-impersonator uses it.
+- **Where `claude-machine` lives** once claude-impersonator uses it. This doesn't block anything before item 13.
 
-See the open decisions in [revocation.md](revocation.md). Neither blocks items 1 to 5.
+The design targets Linux. macOS is item 14.
 
 ## Foundations
 
@@ -27,7 +26,7 @@ Tests, with a fake `aws`:
 - `--print` matches what a real run calls.
 
 ### 2. [machine] Enrolment
-- `claude-machine request` creates the machine key (TPM via `tpm2-tools`, else a mode-600 file on `/home`), the enrolment id stored beside the key, and a certificate request.
+- `claude-machine request` creates the machine key (TPM via `tpm2-tools`, else a mode-600 file in `~/.config/claude-machine/`), the enrolment id stored beside the key, and a certificate request.
 - `claude-machine enrol <request>` (admin) signs the certificate (CN = enrolment id) and creates the role named by the id, whose trust policy accepts only that CN and which grants nothing itself. It then runs the product enrol hooks named in the request.
 - `claude-machine finish <enrolment>` writes the AWS profile (`credential_process` = `aws_signing_helper`).
 - `claude-machine status` shows whether credentials can be had.
@@ -76,7 +75,7 @@ At boot, before unlocking, the unit moves the folders to a new data key: a new d
 - `claude-sync migrate` (one machine) moves the store to epoch 1, writes the first signed manifest, squashes history and force-pushes.
 - `claude-sync migrate --finish` (each machine) switches to its deploy key and deletes `key.txt`.
 
-Sync must treat a last-synced commit that no longer exists as a first sync (this is also needed by item 11). Once every store is migrated, delete the age-key mode: `approve`, `trust`, `recipients/`, `key.txt`.
+Sync must treat a last-synced commit that no longer exists as a first sync (this is also needed by item 11). Once every store is migrated, delete the age-key mode: `approve`, `trust`, `recipients/`, `key.txt`. That removes the only mode a Mac can run, so don't delete it while a Mac still uses claude-sync, unless item 14 has shipped.
 
 ## Revoke
 
@@ -116,3 +115,13 @@ When claude-impersonator reaches §5:
 - its PLAN is updated so the session-text directory is all of `~/.claude`.
 
 This is tracked here so the machine layer's interface is checked against it before it is frozen.
+
+### 14. macOS
+Design: "macOS (later)" in [revocation.md](revocation.md). Nothing built before this needs to change. Work:
+- **[machine]** an encrypted APFS disk image backend for `~/.claude` and the login folders, with the fscrypt calls moved behind a shared interface;
+- **[machine]** a Keychain machine key, ideally in the Secure Enclave;
+- **[machine]** a launchd unlock job;
+- **claude-sync:** refuse a `~/.claude` that is an unmounted mount point, in sync and in the launchers;
+- macOS CI.
+
+No TPM binding on a Mac.
