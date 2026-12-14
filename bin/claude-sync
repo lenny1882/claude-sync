@@ -243,6 +243,33 @@ def save_state(st):
     os.replace(tmp, STATE_FILE)
 
 
+def refresh_ssh_agent():
+    """Take SSH_AUTH_SOCK from systemd's user environment when ours has none.
+
+    A user service gets the systemd environment as it was when the service
+    started. At login the service can start before the desktop's agent (GNOME
+    keyring) adds SSH_AUTH_SOCK there, and the running daemon would then fail
+    every fetch until restarted. Linux only: launchd hands every LaunchAgent
+    the agent socket from the start.
+    """
+    if sys.platform != "linux":
+        return
+    cur = os.environ.get("SSH_AUTH_SOCK")
+    if cur and os.path.exists(cur):
+        return
+    try:
+        out = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    for line in out.splitlines():
+        if line.startswith("SSH_AUTH_SOCK="):
+            sock = line.split("=", 1)[1]
+            if os.path.exists(sock):
+                os.environ["SSH_AUTH_SOCK"] = sock
+            return
+
+
 def git(*args, cwd=None, check=True):
     r = subprocess.run(["git", "-c", "user.name=claude-sync",
                         "-c", "user.email=claude-sync@localhost", *args],
@@ -1004,6 +1031,7 @@ def cmd_daemon(a):
                 last_fp, last_change, dirty = fp, now, True
             if (dirty and now - last_change >= cfg["debounce"]) or now - last_sync >= cfg["interval"]:
                 last_sync, dirty = now, False
+                refresh_ssh_agent()
                 sync(cfg)
                 last_fp, last_err = fingerprint(cfg), None
         except Abort as e:

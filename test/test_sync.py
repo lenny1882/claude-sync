@@ -886,6 +886,60 @@ class LoginTest(unittest.TestCase):
         self.assertEqual(self.login("remove", "b", ok=False).returncode, 1)
 
 
+@unittest.skipUnless(sys.platform == "linux", "systemd user environment is Linux only")
+class SshAgentTest(unittest.TestCase):
+    """The daemon picks up SSH_AUTH_SOCK that systemd gained after it started."""
+
+    def setUp(self):
+        from importlib.machinery import SourceFileLoader
+        import importlib.util
+        loader = SourceFileLoader("claude_sync", str(BIN))
+        spec = importlib.util.spec_from_loader("claude_sync", loader)
+        self.cs = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.cs)
+        self.td = tempfile.TemporaryDirectory()
+        self.sock = Path(self.td.name) / "agent.sock"
+        self.sock.touch()
+        bindir = Path(self.td.name) / "bin"
+        bindir.mkdir()
+        fake = bindir / "systemctl"
+        fake.write_text(f"#!/bin/sh\necho PATH=/usr/bin\necho SSH_AUTH_SOCK={self.sock}\n")
+        fake.chmod(0o755)
+        self.saved = {k: os.environ.get(k) for k in ("PATH", "SSH_AUTH_SOCK")}
+        os.environ["PATH"] = f"{bindir}:{os.environ['PATH']}"
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.td.cleanup()
+
+    def test_missing_is_taken_from_systemd(self):
+        os.environ.pop("SSH_AUTH_SOCK", None)
+        self.cs.refresh_ssh_agent()
+        self.assertEqual(os.environ.get("SSH_AUTH_SOCK"), str(self.sock))
+
+    def test_stale_socket_is_replaced(self):
+        os.environ["SSH_AUTH_SOCK"] = str(Path(self.td.name) / "gone.sock")
+        self.cs.refresh_ssh_agent()
+        self.assertEqual(os.environ.get("SSH_AUTH_SOCK"), str(self.sock))
+
+    def test_live_socket_is_kept(self):
+        live = Path(self.td.name) / "live.sock"
+        live.touch()
+        os.environ["SSH_AUTH_SOCK"] = str(live)
+        self.cs.refresh_ssh_agent()
+        self.assertEqual(os.environ.get("SSH_AUTH_SOCK"), str(live))
+
+    def test_systemd_socket_that_does_not_exist_is_ignored(self):
+        self.sock.unlink()
+        os.environ.pop("SSH_AUTH_SOCK", None)
+        self.cs.refresh_ssh_agent()
+        self.assertIsNone(os.environ.get("SSH_AUTH_SOCK"))
+
+
 class ReadmeTest(unittest.TestCase):
     def test_readme_lists_every_own_entry(self):
         """The README's not-synced rows for working files, per-account files
