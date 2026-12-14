@@ -8,7 +8,7 @@ Everything uses AWS KMS from the start. The machine layer (`claude-machine`: ide
 
 ## 0. Decisions
 The open decisions in [revocation.md](revocation.md). The shared doc "Machine keys: KMS as a TPM replacement", reviewed there, raised most of them.
-- **Where `claude-machine` lives** once claude-impersonator uses it. Blocks item 13.
+- ~~**Where `claude-machine` lives**~~ Decided 2026-12-14: its own repo from the start; name not chosen.
 - **Build order and ownership:** claude-sync builds the machine layer first, or waits for claude-impersonator. Blocks items 1, 2 and 6 to 8.
 - **Machines without a fixed IP:** settled by the shared doc's key ranking (TPM; file with static IP; YubiKey). Still to check: `aws_signing_helper` with a YubiKey over PKCS#11.
 - **Daemon credentials:** likely a per-machine credential broker run by the system. Decide what it serves and how it refuses Claude sessions. Blocks items 2 and 3.

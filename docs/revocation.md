@@ -20,7 +20,7 @@ claude-impersonator's PLAN.md §5 designs a machine identity and a set of KMS ke
   - the CA;
   - the session-text key and the unlock of `~/.claude` at boot.
 
-  It ships as its own command, `claude-machine`, from this repo for now. claude-impersonator adopts it when it reaches §5, instead of building its own. Nothing in this layer names claude-sync.
+  It ships as its own command, `claude-machine`, from its own repo (decided 2026-12-14). claude-sync depends on it, and claude-impersonator adopts it when it reaches §5, instead of building its own. Nothing in this layer names claude-sync.
 - **The claude-sync layer** is everything only claude-sync needs: the store key, the deploy keys, signed writes, the `revoked/` record and the store's side of revocation. It calls `claude-machine` and is attached to machines as a policy of its own.
 
 ### Compatibility contract with claude-impersonator
@@ -218,7 +218,7 @@ Linux machines enrolled before macOS arrives are unaffected.
 AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `ssh-keygen` from OpenSSH 8.1 or later. The tests use fake `aws`, `aws_signing_helper`, `fscrypt` and `tpm2` commands on `PATH`. The existing root-only loop-mounted ext4 run also covers a real `fscrypt` unlock with a raw key.
 
 ## Open decisions
-1. **Where `claude-machine` lives once claude-impersonator adopts it.** Options: stay here, or move to its own repo that both depend on. Its own repo is recommended once there are two users of it. Until then, this repo, with no imports from claude-sync.
+1. **Where `claude-machine` lives.** *Decided 2026-12-14:* its own repo from the start, which claude-sync and later claude-impersonator depend on. Not built inside claude-sync. The repo's name isn't chosen.
 2. **Build order and ownership.** Does claude-sync build the machine layer first, with the shared doc changed to say so, or wait for claude-impersonator, which the doc names as owner?
 3. **Machines without a fixed IP.** *Settled by the shared doc's key ranking (2026-12-14):*
    - a laptop uses its TPM with no IP lock, or a YubiKey with its PIN at boot;
