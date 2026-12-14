@@ -2,14 +2,14 @@
 
 In build order. Design: [revocation.md](revocation.md).
 
-Everything uses AWS KMS from the start. The machine layer (`claude-machine`: identity, CA, session-text key, unlock at boot, machine revocation) is built here, to claude-impersonator's PLAN.md §5, so claude-impersonator can adopt it rather than build its own. Items tagged **[machine]** must not depend on claude-sync. The current age-key mode is kept only until stores are migrated (item 9), then removed.
+Everything uses AWS KMS from the start. The machine layer (`claude-machine`: identity, CA, session-text key, unlock at boot, machine revocation) is built in its own repo (name not chosen), to claude-impersonator's PLAN.md §5, before the claude-sync items, so claude-impersonator can adopt it rather than build its own. Items tagged **[machine]** belong to that repo; they are tracked here until it exists, and must not depend on claude-sync. The current age-key mode is kept only until stores are migrated (item 9), then removed.
 
 **Until item 10 ships, revocation does not work.** The manual process the README describes leaves the revoked key trusted on every machine. A machine that can still push can then put its key back in `recipients/`, and everyone encrypts to it again. Anyone who can push can also forge blobs, including `settings.json` permissions and plugin marketplaces.
 
 ## 0. Decisions
 The open decisions in [revocation.md](revocation.md). The shared doc "Machine keys: KMS as a TPM replacement", reviewed there, raised most of them.
 - ~~**Where `claude-machine` lives**~~ Decided 2026-12-14: its own repo from the start; name not chosen.
-- **Build order and ownership:** claude-sync builds the machine layer first, or waits for claude-impersonator. Blocks items 1, 2 and 6 to 8.
+- ~~**Build order and ownership**~~ Decided 2026-12-14: the machine layer is built now, to PLAN.md §5, without waiting for claude-impersonator.
 - **Machines without a fixed IP:** settled by the shared doc's key ranking (TPM; file with static IP; YubiKey). Still to check: `aws_signing_helper` with a YubiKey over PKCS#11.
 - **Daemon credentials:** likely a per-machine credential broker run by the system. Decide what it serves and how it refuses Claude sessions. Blocks items 2 and 3.
 - **Short-lived certificates:** adopt 7-day certificates with daily renewal through a Lambda, including machines left off and YubiKey key rotation. Blocks items 1, 2 and 10.

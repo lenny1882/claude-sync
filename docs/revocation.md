@@ -13,7 +13,7 @@ A machine is **fully revoked** when a revocation done from elsewhere, without ac
 **Limits:** what a machine read while approved can't be withdrawn. A machine that is running and unlocked when revoked keeps what is already in its kernel keyring until it locks or shuts down. A suspected compromise, as opposed to a lost machine, needs a rotation as well (see "Rotation").
 
 ## Two layers
-claude-impersonator's PLAN.md §5 designs a machine identity and a set of KMS keys for the same purpose. claude-sync will very likely ship first, so it builds that layer itself, to that specification, rather than waiting for it:
+claude-impersonator's PLAN.md §5 designs a machine identity and a set of KMS keys for the same purpose. That layer is built now, in its own repo, to that specification, rather than waiting for claude-impersonator (decided 2026-12-14):
 
 - **The machine layer** is product-neutral. It covers:
   - the machine identity, enrolment and machine-level revocation;
@@ -57,7 +57,7 @@ The machine layer follows PLAN.md §5 exactly where §5 already decides somethin
 - swap that never reaches disk (zram) and `/tmp` in memory.
 
 **Differs, and changes this design (open decisions 2 to 7):**
-1. **Ownership.** The doc has claude-impersonator owning and building the KMS keys, CA, Roles Anywhere, renewal service and alerts. This note has claude-sync building them first, as `claude-machine`.
+1. **Ownership.** The doc has claude-impersonator owning and building the KMS keys, CA, Roles Anywhere, renewal service and alerts. This note has the machine layer's own repo building them first, as `claude-machine` (decided 2026-12-14); the doc now says so.
 2. **Short-lived certificates.**
    - Certificates last 7 days and are renewed daily with a new private key.
    - A renewal Lambda signs each one with the CA's KMS key, logs it, and revokes the previous serial through an imported revocation list (`update-crl`, effective at once).
@@ -219,7 +219,7 @@ AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `
 
 ## Open decisions
 1. **Where `claude-machine` lives.** *Decided 2026-12-14:* its own repo from the start, which claude-sync and later claude-impersonator depend on. Not built inside claude-sync. The repo's name isn't chosen.
-2. **Build order and ownership.** Does claude-sync build the machine layer first, with the shared doc changed to say so, or wait for claude-impersonator, which the doc names as owner?
+2. **Build order and ownership.** *Decided 2026-12-14:* the machine layer is built now, to PLAN.md §5, before claude-sync's revoke work and without waiting for claude-impersonator. The shared doc's owner lines and KMS keys table say so.
 3. **Machines without a fixed IP.** *Settled by the shared doc's key ranking (2026-12-14):*
    - a laptop uses its TPM with no IP lock, or a YubiKey with its PIN at boot;
    - a file key needs a static IP;
