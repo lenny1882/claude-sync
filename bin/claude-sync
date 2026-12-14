@@ -1033,6 +1033,8 @@ def cmd_daemon(a):
                 last_sync, dirty = now, False
                 refresh_ssh_agent()
                 sync(cfg)
+                if last_err:  # so the log's last line is not a failure already over
+                    log("sync recovered")
                 last_fp, last_err = fingerprint(cfg), None
         except Abort as e:
             if str(e) != last_err:  # log/notify once per distinct failure

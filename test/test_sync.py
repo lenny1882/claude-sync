@@ -76,6 +76,34 @@ class SyncTest(unittest.TestCase):
     def sync_both(self):
         self.a.cs("sync"); self.b.cs("sync"); self.a.cs("sync")
 
+    def test_daemon_logs_failure_then_recovery(self):
+        """A cycle that succeeds after a failure logs it, so the log does not
+        end on a failure that is over."""
+        import time
+        cfg_file = self.a.home / ".config/claude-sync/config.json"
+        cfg = json.loads(cfg_file.read_text())
+        cfg["interval"] = 1
+        cfg_file.write_text(json.dumps(cfg))
+        log = self.a.home / ".local/state/claude-sync/log"
+        moved = self.remote + ".away"
+        os.rename(self.remote, moved)
+        d = subprocess.Popen([sys.executable, str(BIN), "daemon"], env=self.a.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            def wait_for(text):
+                for _ in range(60):
+                    if log.exists() and text in log.read_text():
+                        return True
+                    time.sleep(0.5)
+                return False
+            self.assertTrue(wait_for("sync failed"), log.read_text() if log.exists() else "no log")
+            os.rename(moved, self.remote)
+            self.assertTrue(wait_for("sync recovered"), log.read_text())
+            self.assertEqual(log.read_text().splitlines()[-1].split(" ", 2)[2], "sync recovered")
+        finally:
+            d.terminate()
+            d.wait(10)
+
     def test_unapproved_machine_cannot_sync(self):
         c = Machine(self.td.name, "c")
         c.cs("join", self.remote, "--name", "c")
