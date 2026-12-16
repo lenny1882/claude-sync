@@ -62,7 +62,7 @@ In the README, under "Several logins on one machine", so they ship with the rele
 - The `login` commands above, and the list of a login's own entries.
 - The list of shared entries, `login-settings/shared.txt`, and the report of entries on no list.
 - `login-settings/` added to the synced folders (`INCLUDE_DIRS`).
-- `status` runs `login check` when there are logins.
+- The service runs `login check` after every sync cycle when there are logins; `status` runs it as a dry run and changes nothing.
 - Nothing else: claude-sync still syncs `~/.claude`, its store holds logical paths, and one-login, multi-login and not-yet-migrated machines share it.
 
 ## Decided

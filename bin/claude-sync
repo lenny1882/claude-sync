@@ -1140,6 +1140,23 @@ def daemon_ssh():
         os.environ["GIT_SSH_COMMAND"] = DAEMON_SSH
 
 
+def login_repair(last):
+    """The daemon's `login check`: repair logins, log each repair, and log the
+    problems left when they differ from `last`. Returns the problems."""
+    import contextlib, io
+    if not load_logins():
+        return []
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        problems = check_logins()
+    for line in out.getvalue().splitlines():
+        log(f"login repair: {line}")
+    if problems != last:
+        for pr in problems:
+            log(f"login problem: {pr}")
+    return problems
+
+
 def cmd_daemon(a):
     global NET_TIMEOUT, LOCK_TIMEOUT
     cfg = load_cfg()
@@ -1151,6 +1168,7 @@ def cmd_daemon(a):
     log(f"daemon started (pid {os.getpid()})")
     last_fp, last_change, last_sync, dirty = None, 0, 0, False
     last_err, stale_told = None, False
+    login_problems, login_err = [], None
     while True:
         now = time.time()
         err = None
@@ -1175,6 +1193,13 @@ def cmd_daemon(a):
             err = repr(e)
             if err != last_err:
                 log(f"unexpected error: {e!r}\n" + traceback.format_exc().rstrip(), notify=True)
+        if last_sync == now:  # a sync cycle ran (or failed) just now
+            try:
+                login_problems, login_err = login_repair(login_problems), None
+            except Exception as e:  # never stop syncing over a login repair
+                if repr(e) != login_err:
+                    log(f"login repair failed: {e!r}")
+                login_err = repr(e)
         if err is not None:
             last_sync, last_err = now, err
             record_health(err)
@@ -1255,7 +1280,8 @@ def cmd_status(a):
     if st.get("pending_del"):
         print(f"remote deletions waiting for a locked/absent target: {len(st['pending_del'])}")
     if load_logins():
-        problems = check_logins()
+        # report only: the daemon repairs (login_repair), and so does `login check`
+        problems = check_logins(dry=True)
         print(f"logins: {', '.join(sorted(load_logins()))}  problems: {len(problems)}")
         for pr in problems:
             print("login problem:", pr)
@@ -1560,7 +1586,7 @@ def protection_problem(ldir):
     return None
 
 
-def write_launcher(name, env):
+def write_launcher(name, env, dry=False):
     """~/.local/bin/claude-<name>: runs Claude Code as this login. Given a path
     to a claude binary first (VS Code's claudeProcessWrapper), runs that."""
     ldir, ls = login_dir(name), SHARED / "login-settings"
@@ -1590,7 +1616,8 @@ exec "$bin" "$@"
 """
     p = launcher_path(name)
     if not (p.exists() and p.read_text() == text):
-        atomic_write(p, text.encode(), mode=0o755)
+        if not dry:
+            atomic_write(p, text.encode(), mode=0o755)
         return True
     return False
 
@@ -1600,7 +1627,8 @@ def shlex_quote(s):
     return shlex.quote(s)
 
 
-def write_guard(logins):
+def write_guard(logins, dry=False):
+    """Returns True if the guard or a shell profile changed (or, dry, would)."""
     """~/.config/claude-sync/logins.sh: a `claude` function refusing to start a
     session with no login chosen, sourced from the shell profile."""
     if logins:
@@ -1620,15 +1648,26 @@ claude() {{
 """
     else:
         text = "# Written by claude-sync: no logins, so no `claude` guard.\n"
+    changed = False
     if not (GUARD_FILE.exists() and GUARD_FILE.read_text() == text):
-        atomic_write(GUARD_FILE, text.encode(), mode=0o644)
+        changed = True
+        if dry:
+            print(f"would write {GUARD_FILE}")
+        else:
+            atomic_write(GUARD_FILE, text.encode(), mode=0o644)
+            print(f"wrote {GUARD_FILE}")
     profiles = [HOME / f for f in (".bashrc", ".zshrc") if (HOME / f).exists()] or [HOME / ".bashrc"]
     for prof in profiles:
         cur = prof.read_text() if prof.exists() else ""
         if GUARD_LINE not in cur:
+            changed = True
+            if dry:
+                print(f"would add a line to {prof} that loads the `claude` guard")
+                continue
             with open(prof, "a") as f:
                 f.write(("\n" if cur and not cur.endswith("\n") else "") + GUARD_LINE + "\n")
             print(f"added a line to {prof} that loads the `claude` guard")
+    return changed
 
 
 def fix_plugin_paths(dry=False):
@@ -1749,10 +1788,9 @@ def check_logins(dry=False):
         prot = protection_problem(ldir)
         if prot:
             problems.append(prot)
-        if not dry and write_launcher(name, info.get("env", {})):
-            print(f"wrote {launcher_path(name)}")
-    if not dry:
-        write_guard(logins)
+        if write_launcher(name, info.get("env", {}), dry=dry):
+            print(f"{'would write' if dry else 'wrote'} {launcher_path(name)}")
+    write_guard(logins, dry=dry)
     for p in fix_plugin_paths(dry=dry):
         print(f"{'would rewrite' if dry else 'rewrote'} plugin paths through a login in {p}")
     return problems

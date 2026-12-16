@@ -1034,6 +1034,40 @@ class ServiceEnvTest(SyncTest):
         self.assertIn("failing since", st)
         self.assertRegex(st, r"service: \S")
 
+    def broken_login(self):
+        """Login x with a plugin path recorded through it and its CLAUDE.md
+        link removed: two things for a repair to fix."""
+        self.a.cs("login", "add", "x", "--no-login")
+        lx, sh = self.a.home / ".claude-x", self.a.home / ".claude"
+        rec = sh / "plugins/installed_plugins.json"
+        rec.parent.mkdir(parents=True, exist_ok=True)
+        rec.write_text(json.dumps({"version": 2, "plugins": {"p@m": [
+            {"scope": "user", "installPath": f"{lx}/plugins/cache/m/p/1.0"}]}}))
+        (lx / "rules").unlink()
+        return lx, sh, rec
+
+    def test_status_reports_login_repairs_and_changes_nothing(self):
+        self.a.cs("sync")
+        lx, sh, rec = self.broken_login()
+        before = rec.read_text()
+        st = self.a.cs("status").stdout
+        self.assertIn(f"would rewrite plugin paths through a login in {rec}", st)
+        self.assertIn(f"would link {lx / 'rules'}", st)
+        self.assertEqual(rec.read_text(), before)
+        self.assertFalse(os.path.lexists(lx / "rules"))
+
+    def test_daemon_repairs_logins_and_logs_it(self):
+        lx, sh, rec = self.broken_login()
+        self.set_cfg(self.a, interval=1)
+        self.daemon(self.a)
+        self.wait_log(self.a, f"login repair: rewrote plugin paths through a login in {rec}")
+        self.wait_log(self.a, f"login repair: linked {lx / 'rules'}")
+        self.assertIn(f"{sh}/plugins/cache/m/p/1.0", rec.read_text())
+        self.assertTrue((lx / "rules").is_symlink())
+        import time
+        time.sleep(3)  # later cycles find nothing to repair and log nothing more
+        self.assertEqual(self.log_of(self.a).count("login repair: rewrote"), 1, self.log_of(self.a))
+
 
 class SshAgentTest(unittest.TestCase):
     """The daemon picks up SSH_AUTH_SOCK that systemd gained after it started."""
