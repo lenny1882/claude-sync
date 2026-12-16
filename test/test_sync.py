@@ -33,7 +33,7 @@ class Machine:
         self.home = Path(root) / name
         self.name = name
         (self.home / ".claude").mkdir(parents=True)
-        self.env = {**os.environ, "HOME": str(self.home)}
+        self.env = {**os.environ, "HOME": str(self.home), "CLAUDE_SYNC_NO_NOTIFY": "1"}
         self.bin = BIN
 
     def cs(self, *args, ok=True):
@@ -915,6 +915,126 @@ class LoginTest(unittest.TestCase):
 
 
 @unittest.skipUnless(sys.platform == "linux", "systemd user environment is Linux only")
+class ServiceEnvTest(SyncTest):
+    """The daemon as a user service runs it: a bare PATH, no prompts, nobody
+    watching. Each fault has to end in a log line and in `status`."""
+
+    def set_cfg(self, m, **kw):
+        f = m.home / ".config/claude-sync/config.json"
+        cfg = json.loads(f.read_text())
+        cfg.update(kw)
+        f.write_text(json.dumps(cfg))
+
+    def log_of(self, m):
+        f = m.home / ".local/state/claude-sync/log"
+        return f.read_text() if f.exists() else ""
+
+    def daemon(self, m, env=None):
+        d = subprocess.Popen([sys.executable, str(BIN), "daemon"], env=env or m.env,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (d.terminate(), d.wait(10)))
+        return d
+
+    def wait_log(self, m, text, tries=60):
+        import time
+        for _ in range(tries):
+            if text in self.log_of(m):
+                return True
+            time.sleep(0.5)
+        self.fail(f"no {text!r} in log:\n{self.log_of(m)}")
+
+    def bare_path(self):
+        """A service's PATH: has git, lacks age. Skips where age is there too."""
+        bare = "/usr/bin:/bin"
+        if shutil.which("git", path=bare) is None or shutil.which("age", path=bare):
+            self.skipTest("needs git and no age in /usr/bin:/bin")
+        for d in ("/opt/homebrew/bin", "/usr/local/bin"):
+            if os.access(f"{d}/age", os.X_OK):
+                self.skipTest(f"age in {d}, which claude-sync searches")
+        return bare
+
+    def test_age_in_local_bin_found_with_a_bare_path(self):
+        env = {**self.a.env, "PATH": self.bare_path()}
+        lb = self.a.home / ".local/bin"
+        lb.mkdir(parents=True, exist_ok=True)
+        for t in ("age", "age-keygen"):
+            (lb / t).symlink_to(shutil.which(t))
+        self.a.write("CLAUDE.md", "from a bare PATH\n")
+        r = subprocess.run([sys.executable, str(BIN), "sync"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.b.cs("sync")
+        self.assertEqual(self.b.read("CLAUDE.md"), "from a bare PATH\n")
+
+    def test_missing_age_is_named_in_log_and_status(self):
+        env = {**self.a.env, "PATH": self.bare_path()}
+        self.set_cfg(self.a, interval=1)
+        self.daemon(self.a, env)
+        self.wait_log(self.a, "age not found on PATH")
+        st = self.a.cs("status").stdout
+        self.assertIn("failing since", st)
+        self.assertIn("age not found on PATH", st)
+
+    def test_install_writes_the_tools_path_into_the_service(self):
+        shim = Path(self.td.name) / "session-shims"
+        shim.mkdir()
+        env = {**self.a.env, "PATH": f"{shim}:{os.environ['PATH']}"}
+        r = subprocess.run([sys.executable, str(BIN), "install"], env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        unit = (self.a.home / "Library/LaunchAgents/com.claude-sync.plist" if sys.platform == "darwin"
+                else self.a.home / ".config/systemd/user/claude-sync.service").read_text()
+        m = re.search(r'Environment="PATH=([^"]*)"', unit) or \
+            re.search(r"<key>PATH</key><string>([^<]*)</string>", unit)
+        self.assertTrue(m, unit)
+        dirs = m.group(1).split(":")
+        for t in ("git", "age", "age-keygen"):
+            self.assertIn(str(Path(shutil.which(t)).parent), dirs, (t, r.stdout))
+        self.assertNotIn(str(shim), dirs)
+        self.assertIn("/usr/bin", dirs)
+
+    def test_hung_fetch_times_out(self):
+        hang = Path(self.td.name) / "hang-ssh"
+        hang.write_text("#!/bin/sh\nexec sleep 20\n")
+        hang.chmod(0o755)
+        store = self.a.home / ".local/state/claude-sync/store"
+        subprocess.run(["git", "-C", str(store), "remote", "set-url", "origin", "nohost:x.git"], check=True)
+        self.set_cfg(self.a, interval=1, net_timeout=2)
+        self.daemon(self.a, {**self.a.env, "GIT_SSH_COMMAND": str(hang)})
+        self.wait_log(self.a, "git fetch timed out after 2s")
+
+    def test_held_lock_times_out_naming_the_holder(self):
+        import fcntl
+        lockf = open(self.a.home / ".local/state/claude-sync/lock", "w")
+        self.addCleanup(lockf.close)
+        fcntl.flock(lockf, fcntl.LOCK_EX)
+        lockf.write("424242")
+        lockf.flush()
+        self.set_cfg(self.a, interval=1, lock_timeout=1)
+        self.daemon(self.a)
+        self.wait_log(self.a, "(pid 424242) has held the lock")
+
+    def test_long_failure_is_reported_once(self):
+        self.set_cfg(self.a, interval=1, stale_after=2)
+        os.rename(self.remote, self.remote + ".away")
+        self.addCleanup(lambda: os.path.exists(self.remote + ".away")
+                        and os.rename(self.remote + ".away", self.remote))
+        self.daemon(self.a)
+        self.wait_log(self.a, "no successful sync since")
+        import time
+        time.sleep(4)
+        self.assertEqual(self.log_of(self.a).count("no successful sync since"), 1, self.log_of(self.a))
+
+    def test_status_shows_last_sync_then_failure(self):
+        self.a.cs("sync")
+        st = self.a.cs("status").stdout
+        self.assertRegex(st, r"last synced: \d{4}-\d\d-\d\d .* ago\)")
+        self.assertNotIn("failing since", st)
+        os.rename(self.remote, self.remote + ".away")
+        self.a.cs("sync", ok=False)
+        st = self.a.cs("status").stdout
+        self.assertIn("failing since", st)
+        self.assertRegex(st, r"service: \S")
+
+
 class SshAgentTest(unittest.TestCase):
     """The daemon picks up SSH_AUTH_SOCK that systemd gained after it started."""
 

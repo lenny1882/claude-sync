@@ -87,6 +87,17 @@ Revoking does not cut a machine off at once. Re-keying only stops it reading cha
 
 `install` writes the service file without the package installer (`--enable` starts it); `./install.sh` calls it for you.
 
+A user service does not get the login shell's `PATH`: systemd's default and launchd's `/usr/bin:/bin:/usr/sbin:/sbin` miss `~/.local/bin` and Homebrew. `install` writes a `PATH` into the service: the folders on its own `PATH` that hold `git`, `age` or `age-keygen`, in the same order, then the system folders. It warns if any of the three is missing. Every command also looks for a missing one in `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`. A program still not found fails the sync with `<name> not found on PATH (...)`.
+
+`status` shows whether the service is running, when the last successful sync was, and the error and start time of a failure still going on. It warns when a running service has not tried to sync for more than three intervals, which means it is stuck and needs a restart. These come from `~/.local/state/claude-sync/health.json`, which the daemon and `sync` write after every attempt.
+
+The daemon is built not to stop silently:
+
+- It logs `daemon started` when it starts, and each distinct failure once, with a traceback for an unexpected error.
+- After an hour with no successful sync (`stale_after` in `config.json`, in seconds), it logs and notifies once: `notify-send` on Linux, Notification Centre on macOS.
+- A fetch, push or clone that takes longer than `net_timeout` (120 s) fails the cycle. Unless you set `GIT_SSH_COMMAND`, `GIT_SSH` or `core.sshCommand`, ssh runs with `BatchMode=yes`, `ConnectTimeout=30` and `ServerAliveInterval=15`, so it fails instead of prompting or waiting on a dead connection.
+- If another claude-sync run holds the lock for longer than `lock_timeout` (600 s), the cycle fails, naming that run's pid. A command run by hand still waits, and says which pid it is waiting for.
+
 An optional `SessionStart` hook running `claude-sync sync` is only useful on ephemeral machines without a service manager; it is deliberately not installed.
 
 ## Several logins on one machine

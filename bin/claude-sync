@@ -10,7 +10,8 @@ Dependencies: git, age (+age-keygen), python3 stdlib.
 """
 import argparse, errno, fcntl, hashlib, hmac, json, os, re, secrets, shutil, socket
 import struct
-import subprocess, sys, tempfile, time
+import subprocess, sys, tempfile, time, traceback
+from xml.sax.saxutils import escape as xml_escape
 from pathlib import Path
 
 HOME = Path.home()
@@ -21,7 +22,23 @@ CFG_FILE = CFG_DIR / "config.json"
 KEY_FILE = CFG_DIR / "key.txt"
 STATE_FILE = STATE_DIR / "state.json"
 LOG_FILE = STATE_DIR / "log"
+HEALTH_FILE = STATE_DIR / "health.json"
 BRANCH = "data"
+
+# Programs claude-sync runs. A user service does not get the login shell's
+# PATH (systemd's default and launchd's /usr/bin:/bin:/usr/sbin:/sbin miss
+# ~/.local/bin and Homebrew), so `install` writes the PATH it ran with into the
+# service, and each command also looks in these folders for any it can't find.
+TOOLS = ("git", "age", "age-keygen")
+TOOL_DIRS = (HOME / ".local" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin"))
+
+# Set by the daemon only (from config, defaults below): an interactive
+# `claude-sync sync` may wait at an ssh passphrase prompt or for another run.
+NET_TIMEOUT = None   # seconds a git fetch/push/clone may take
+LOCK_TIMEOUT = None  # seconds to wait for another claude-sync run to finish
+DEFAULTS = {"net_timeout": 120, "lock_timeout": 600, "stale_after": 3600}
+DAEMON_SSH = ("ssh -o BatchMode=yes -o ConnectTimeout=30 "
+              "-o ServerAliveInterval=15 -o ServerAliveCountMax=4")
 
 # plugins/installed_plugins.json and plugins/known_marketplaces.json are not
 # synced: Claude Code writes them about its own plugins/cache/ and
@@ -215,8 +232,76 @@ def log(msg, notify=False):
     with open(LOG_FILE, "a") as f:
         f.write(line + "\n")
     print(line, file=sys.stderr)
-    if notify and shutil.which("notify-send"):
-        subprocess.run(["notify-send", "claude-sync", msg], check=False)
+    if notify:
+        desktop_notify(msg)
+
+
+def desktop_notify(msg):
+    if os.environ.get("CLAUDE_SYNC_NO_NOTIFY"):
+        return
+    msg = msg.splitlines()[0] if msg else msg
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["osascript", "-e", "on run argv", "-e",
+                            'display notification (item 1 of argv) with title "claude-sync"',
+                            "-e", "end run", msg], capture_output=True, timeout=10)
+        elif shutil.which("notify-send"):
+            subprocess.run(["notify-send", "claude-sync", msg], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def ensure_tools():
+    """Add a folder from TOOL_DIRS to PATH for each of TOOLS not on it.
+    Returns the ones still missing."""
+    for t in TOOLS:
+        if shutil.which(t):
+            continue
+        for d in TOOL_DIRS:
+            if os.access(d / t, os.X_OK):
+                os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + str(d)
+                break
+    return [t for t in TOOLS if not shutil.which(t)]
+
+
+def run_tool(cmd, timeout=None, what=None, **kw):
+    """subprocess.run that turns a missing program or a timeout into Abort.
+    `what` names the command in the timeout message."""
+    try:
+        return subprocess.run(cmd, timeout=timeout, **kw)
+    except FileNotFoundError:
+        cwd = kw.get("cwd")
+        if cwd and not Path(cwd).is_dir():
+            raise Abort(f"{cwd} missing")
+        raise Abort(f"{cmd[0]} not found on PATH ({os.environ.get('PATH', '')})", notify=True)
+    except subprocess.TimeoutExpired:
+        raise Abort(f"{what or cmd[0]} timed out after {timeout}s", notify=True)
+
+
+def load_health():
+    try:
+        return json.loads(HEALTH_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def record_health(err=None):
+    """Record a sync attempt's outcome for `status`: err is None on success."""
+    h = load_health()
+    now = time.time()
+    h["last_attempt"] = now
+    if err is None:
+        h["last_ok"] = now
+        h.pop("error", None)
+        h.pop("error_since", None)
+    else:
+        if h.get("error") != err:
+            h["error_since"] = now
+        h["error"] = err
+    try:
+        atomic_write(HEALTH_FILE, json.dumps(h).encode())
+    except OSError:
+        pass
 
 
 def load_cfg():
@@ -271,9 +356,11 @@ def refresh_ssh_agent():
 
 
 def git(*args, cwd=None, check=True):
-    r = subprocess.run(["git", "-c", "user.name=claude-sync",
-                        "-c", "user.email=claude-sync@localhost", *args],
-                       cwd=cwd or STORE, capture_output=True)
+    net = args[0] in ("fetch", "push", "clone", "ls-remote")
+    r = run_tool(["git", "-c", "user.name=claude-sync",
+                  "-c", "user.email=claude-sync@localhost", *args],
+                 cwd=cwd or STORE, capture_output=True, timeout=NET_TIMEOUT if net else None,
+                 what=f"git {args[0]}")
     if check and r.returncode:
         raise Abort(f"git {' '.join(args)}: {r.stderr.decode().strip()}")
     return r
@@ -308,14 +395,14 @@ def recipients_file():
 
 
 def enc(data):
-    r = subprocess.run(["age", "-R", recipients_file()], input=data, capture_output=True)
+    r = run_tool(["age", "-R", recipients_file()], input=data, capture_output=True)
     if r.returncode:
         raise Abort("age encrypt: " + r.stderr.decode())
     return r.stdout
 
 
 def dec(data):
-    r = subprocess.run(["age", "-d", "-i", str(KEY_FILE)], input=data, capture_output=True)
+    r = run_tool(["age", "-d", "-i", str(KEY_FILE)], input=data, capture_output=True)
     if r.returncode:
         raise Abort("cannot decrypt (is this machine approved? see `claude-sync join`): "
                     + r.stderr.decode().strip())
@@ -554,7 +641,7 @@ def merge(cfg, logical, base, ours, theirs, our_mtime, their_mtime, path):
             for n, b in (("ours", ours), ("base", base or b""), ("theirs", theirs)):
                 (Path(td) / n).write_bytes(b)
                 fs.append(str(Path(td) / n))
-            r = subprocess.run(["git", "merge-file", "-p", *flags, *fs], capture_output=True)
+            r = run_tool(["git", "merge-file", "-p", *flags, *fs], capture_output=True)
             return r.returncode, r.stdout
 
     is_json = logical.endswith(".json")
@@ -630,10 +717,33 @@ def _valid_json(b):
 
 # ---------------------------------------------------------------------- sync
 class Lock:
+    """One claude-sync run at a time. The holder's pid is in the lock file.
+    The daemon gives up after LOCK_TIMEOUT; a command run by hand waits."""
     def __enter__(self):
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        self.f = open(STATE_DIR / "lock", "w")
-        fcntl.flock(self.f, fcntl.LOCK_EX)
+        self.f = open(STATE_DIR / "lock", "a+")
+        start, told = time.time(), False
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                self.f.seek(0)
+                holder = self.f.read().strip() or "unknown"
+                waited = time.time() - start
+                if LOCK_TIMEOUT is not None and waited >= LOCK_TIMEOUT:
+                    self.f.close()
+                    raise Abort(f"another claude-sync run (pid {holder}) has held the lock "
+                                f"for over {int(waited)}s", notify=True)
+                if LOCK_TIMEOUT is None and not told:
+                    print(f"claude-sync: waiting for another run (pid {holder}) to finish",
+                          file=sys.stderr)
+                    told = True
+                time.sleep(0.5)
+        self.f.seek(0)
+        self.f.truncate()
+        self.f.write(str(os.getpid()))
+        self.f.flush()
 
     def __exit__(self, *a):
         self.f.close()
@@ -1019,12 +1129,31 @@ def cmd_trust(a):
         save_cfg(cfg)
 
 
+def daemon_ssh():
+    """Make ssh fail rather than wait: no prompt (BatchMode), and a dead
+    connection is dropped. Left alone if the user set an ssh command."""
+    if os.environ.get("GIT_SSH_COMMAND") or os.environ.get("GIT_SSH"):
+        return
+    r = subprocess.run(["git", "config", "--get", "core.sshCommand"], capture_output=True,
+                       cwd=str(HOME))
+    if not r.stdout.strip():
+        os.environ["GIT_SSH_COMMAND"] = DAEMON_SSH
+
+
 def cmd_daemon(a):
+    global NET_TIMEOUT, LOCK_TIMEOUT
     cfg = load_cfg()
+    NET_TIMEOUT = cfg.get("net_timeout", DEFAULTS["net_timeout"])
+    LOCK_TIMEOUT = cfg.get("lock_timeout", DEFAULTS["lock_timeout"])
+    stale_after = cfg.get("stale_after", DEFAULTS["stale_after"])
+    daemon_ssh()
+    started = time.time()
+    log(f"daemon started (pid {os.getpid()})")
     last_fp, last_change, last_sync, dirty = None, 0, 0, False
-    last_err = None
+    last_err, stale_told = None, False
     while True:
         now = time.time()
+        err = None
         try:
             fp = fingerprint(cfg)
             if fp != last_fp:
@@ -1032,19 +1161,80 @@ def cmd_daemon(a):
             if (dirty and now - last_change >= cfg["debounce"]) or now - last_sync >= cfg["interval"]:
                 last_sync, dirty = now, False
                 refresh_ssh_agent()
+                ensure_tools()
                 sync(cfg)
+                record_health()
                 if last_err:  # so the log's last line is not a failure already over
                     log("sync recovered")
-                last_fp, last_err = fingerprint(cfg), None
+                last_fp, last_err, stale_told = fingerprint(cfg), None, False
         except Abort as e:
-            if str(e) != last_err:  # log/notify once per distinct failure
+            err = str(e)
+            if err != last_err:  # log/notify once per distinct failure
                 log(f"sync failed: {e}", notify=e.notify)
-            last_sync, last_err = now, str(e)
         except Exception as e:  # keep the daemon alive
-            if repr(e) != last_err:
-                log(f"unexpected error: {e!r}")
-            last_sync, last_err = now, repr(e)
+            err = repr(e)
+            if err != last_err:
+                log(f"unexpected error: {e!r}\n" + traceback.format_exc().rstrip(), notify=True)
+        if err is not None:
+            last_sync, last_err = now, err
+            record_health(err)
+            since = max(load_health().get("last_ok") or 0, started)
+            if not stale_told and now - since >= stale_after:
+                log(f"no successful sync since {time.strftime('%F %T', time.localtime(since))}: "
+                    f"{err.splitlines()[0]}", notify=True)
+                stale_told = True
         time.sleep(3)
+
+
+def service_state():
+    """running, stopped, not installed, or unknown (the service manager did not answer)."""
+    if sys.platform == "darwin":
+        if not (HOME / "Library/LaunchAgents/com.claude-sync.plist").exists():
+            return "not installed"
+        try:
+            r = subprocess.run(["launchctl", "list", "com.claude-sync"], capture_output=True,
+                               timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return "unknown"
+        return "running" if r.returncode == 0 else "stopped"
+    if not (HOME / ".config/systemd/user/claude-sync.service").exists():
+        return "not installed"
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", "claude-sync.service"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+    out = r.stdout.strip()
+    return {"active": "running", "inactive": "stopped", "failed": "stopped (failed)"}.get(
+        out, "unknown" if not out else out)
+
+
+def _ago(t):
+    d = int(time.time() - t)
+    for unit, n in (("d", 86400), ("h", 3600), ("min", 60)):
+        if d >= n:
+            return f"{d // n} {unit} ago"
+    return f"{d} s ago"
+
+
+def health_lines(cfg):
+    """What `status` says about the service and the last syncs."""
+    h = load_health()
+    svc = service_state()
+    out = [f"service: {svc}"]
+    fmt = lambda t: time.strftime("%F %T", time.localtime(t))
+    if h.get("last_ok"):
+        out.append(f"last synced: {fmt(h['last_ok'])} ({_ago(h['last_ok'])})")
+    else:
+        out.append("last synced: no successful sync recorded")
+    if h.get("error"):
+        out.append(f"failing since {fmt(h['error_since'])}: {h['error'].splitlines()[0]}")
+    last = h.get("last_attempt")
+    # the daemon attempts at least every interval; far longer means it is stuck
+    if svc == "running" and last and time.time() - last > 3 * cfg.get("interval", 60) + 60:
+        out.append(f"warning: the service has not attempted a sync since {fmt(last)} "
+                   f"({_ago(last)}); it may be stuck: restart it")
+    return out
 
 
 def cmd_status(a):
@@ -1056,6 +1246,8 @@ def cmd_status(a):
     conflicts = [str(p) for p in Path(cfg["claude_dir"]).rglob("*.conflict-*")]
     print(f"machine: {cfg['machine']}\nremote: {cfg['remote']}\nbase: {st['base']}")
     print(f"tracked: {len(st['files'])}  local changes pending: {len(pend)}")
+    for line in health_lines(cfg):
+        print(line)
     for c in conflicts:
         print("conflict file:", c)
     for d in locked:
@@ -1071,7 +1263,28 @@ def cmd_status(a):
         print("--- log\n" + "".join(LOG_FILE.read_text().splitlines(True)[-5:]), end="")
 
 
+SYSTEM_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
+
+
+def service_path():
+    """The PATH the service gets: the folders of this shell's PATH (or of
+    TOOL_DIRS) that hold one of TOOLS, in PATH order, then the system folders.
+    Not the whole shell PATH: that can hold folders only right for the shell
+    it came from, such as one session's command shims."""
+    ensure_tools()
+    dirs = []
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if d and d not in dirs and any(os.access(os.path.join(d, t), os.X_OK) for t in TOOLS):
+            dirs.append(d)
+    return os.pathsep.join(dirs + [d for d in SYSTEM_PATH if d not in dirs])
+
+
 def cmd_install(a):
+    missing = ensure_tools()
+    if missing:
+        print(f"warning: not found on PATH or in {', '.join(map(str, TOOL_DIRS))}: "
+              f"{', '.join(missing)}; the service cannot sync until they are installed")
+    path = service_path()
     script = Path(__file__).resolve()
     skill = script.parent.parent / "skills" / "claude-sync"
     sdir = HOME / ".claude" / "skills"
@@ -1085,6 +1298,7 @@ def cmd_install(a):
         p.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict><key>Label</key><string>com.claude-sync</string>
 <key>ProgramArguments</key><array><string>{sys.executable}</string><string>{script}</string><string>daemon</string></array>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>{xml_escape(path)}</string></dict>
 <key>RunAtLoad</key><true/><key>KeepAlive</key><true/></dict></plist>
 """)
         if a.enable:
@@ -1096,6 +1310,7 @@ def cmd_install(a):
 Description=claude-sync watcher
 
 [Service]
+Environment="PATH={path.replace('%', '%%').replace(chr(92), chr(92) * 2).replace('"', chr(92) + '"')}"
 ExecStart={sys.executable} {script} daemon
 Restart=on-failure
 RestartSec=10
@@ -1725,7 +1940,19 @@ def cmd_login_remove(a):
     write_guard(logins)
 
 
+def cmd_sync(a):
+    if a.dry_run:
+        return dry_run(allow_mass_delete=a.allow_mass_delete)
+    try:
+        sync(allow_mass_delete=a.allow_mass_delete)
+    except Abort as e:
+        record_health(str(e))
+        raise
+    record_health()
+
+
 def main():
+    ensure_tools()
     ap = argparse.ArgumentParser(prog="claude-sync")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for n in ("init", "join"):
@@ -1748,7 +1975,7 @@ def main():
                    help="push even if this cycle deletes most synced files")
     p.add_argument("--dry-run", action="store_true",
                    help="list what this cycle would pull and push, and change nothing")
-    p.set_defaults(fn=lambda a: (dry_run if a.dry_run else sync)(allow_mass_delete=a.allow_mass_delete))
+    p.set_defaults(fn=cmd_sync)
     p = sub.add_parser("login", help="several Claude logins sharing ~/.claude (README: \"Several logins on one machine\")")
     lsub = p.add_subparsers(dest="login_cmd", required=True)
     q = lsub.add_parser("add", help="make login ~/.claude-NAME and its launcher claude-NAME")
