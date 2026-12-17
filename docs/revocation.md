@@ -186,6 +186,20 @@ The revoked machine's session-text data key is only ever unwrapped by that machi
 ### Monthly re-key (machine layer)
 The boot unit moves `~/.claude` and the login folders to a new data key before unlocking: a new directory, the files copied across, the old one deleted, then renamed into place. Nothing is running yet at that point. A machine overdue for a reboot is reported by `claude-machine status`, and by claude-sync's `status`.
 
+## Recovery without AWS (offline recovery key)
+*Added 2026-12-17.* Losing the AWS account, or a KMS key, is the worst case: every KMS-wrapped key becomes unreadable. A recovery key keeps the claude-sync store and claude-impersonator's encrypted S3 data decryptable without AWS, by the owner, by hand. Where copies of the encrypted files are kept is the owner's concern, not this design's.
+
+- **The key pair.** One age X25519 key pair. The owner generates it with `age-keygen` on a computer that is never enrolled. The private half never touches an enrolled machine or AWS. The public half (the recipient) is given to `claude-machine bootstrap` and written into every machine's machine-layer config.
+- **Wrapped twice.** The shared wrap function writes every data key twice, side by side in the same record: once under KMS as now, and once to the recovery recipient, as `{"wrapper": "age-recovery", "recipient": <public key>, "wrapped": <age ciphertext>}`. Machines only ever unwrap the KMS copy. The unwrap function refuses an `age-recovery` entry, and the broker has no operation for it.
+- **What gets the second copy:** data keys whose data leaves the machine.
+  - claude-sync: the store key of every epoch, in `keys/store.json`.
+  - claude-impersonator: each record segment's data key (transcripts, drafts, the decision log), the pipeline state's backups in S3, and the builds in S3.
+  - Not session text on the machine's own disk: it never leaves the machine, except as claude-impersonator's records.
+- **Recovery by hand.** On any computer, with the private half and a copy of the files: `age -d -i <recovery key>` on the `age-recovery` copy gives the data key, which decrypts the data. A small script that does this for the store and for records may ship with `claude-machine`. It needs no AWS and is never installed as part of a machine.
+- **Revocation still holds.** Machines hold only the public half, which can wrap but never unwrap, so a revoked or stolen machine gains nothing from the second copies. Records keep their property that a machine can add but never read back.
+- **The risk.** The private half is a master key. Anyone holding it and a copy of the files can read everything, including history from before a revocation, and neither revocation nor `--rotate` changes that. If it may have leaked: make a new key pair, give its public half to every machine, then run `--rotate` (a new store epoch, history squashed). Copies already made, and claude-impersonator's records already in S3, stay readable with the old key.
+- **The recovery passphrase (decision 6) is a separate question.** It would unlock a machine's own disk offline. This key is for losing AWS.
+
 ## Migration from the age-key mode
 1. **Bootstrap.** Run both bootstraps, without creating a store.
 2. **Enrol.** Enrol each existing machine. Its request comes from `claude-machine request` plus `claude-sync join --existing`. `claude-machine finish` replaces the current fscrypt protector on `~/.claude` with the session-text one, after checking that the new one unlocks.
@@ -283,4 +297,4 @@ Found 2026-12-17 while settling decision 4, from PLAN.md at commit dda0ece:
    - **Whose it is:** this is corpus data leaking after a legitimate read, not a credential leak, so it's claude-impersonator's to solve, not the broker's (decided 2026-12-17).
    - **Ruled out:** taking the raw conversation away from Opus, which costs draft quality and needs another validation round.
    - **Candidate:** an output check in `voice-runtime` that refuses a draft with long word-for-word overlap with an exemplar, over a length cap, or not shaped like ordinary prose. It won't catch a reworded leak.
-
+5. **Recovery key.** Record segments, pipeline-state backups and builds in S3 get a second copy of their data key, wrapped to the owner's offline recovery key ("Recovery without AWS"). Machines and the build machine never unwrap it; the shared wrap function writes it, and the unwrap function refuses it.
