@@ -10,7 +10,7 @@ Everything uses AWS KMS from the start. The machine layer (`claude-machine`: ide
 The open decisions in [revocation.md](revocation.md). The shared doc "Machine keys: KMS as a TPM replacement", reviewed there, raised most of them.
 - ~~**Where `claude-machine` lives**~~ Decided 2026-12-14: its own repo from the start; name not chosen.
 - ~~**Build order and ownership**~~ Decided 2026-12-14: the machine layer is built now, to PLAN.md §5, without waiting for claude-impersonator.
-- **Machines without a fixed IP:** settled by the shared doc's key ranking (TPM; file with static IP; YubiKey). Still to check: `aws_signing_helper` with a YubiKey over PKCS#11.
+- **Machines without a fixed IP:** settled by the shared doc's key ranking (TPM; file with static IP; YubiKey). Checked 2026-12-17: the helper supports a YubiKey over PKCS#11 on paper (untested); open: how the broker passes the PIN without exposing it (design, decision 3).
 - ~~**Daemon credentials**~~ Decided 2026-12-14 and 2026-12-17: a per-machine broker run as root, serving named operations only, each to its own list of callers; Claude sessions are kept out by the sandbox, configured in managed settings. See item 2a and decision 4 in [revocation.md](revocation.md).
 - ~~**Short-lived certificates**~~ Decided 2026-12-17: key files 7 days, renewed daily with a new key; TPM and YubiKey 30 days, renewed with the same key; a machine off past expiry is re-enrolled by hand (`enrol --reenrol`, item 2).
 - ~~**Recovery passphrase**~~ Decided 2026-12-17: none; `~/.claude` unlocks only through KMS, and an offline boot waits for it. Losing AWS is item 3a.

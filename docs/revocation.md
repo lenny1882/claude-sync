@@ -241,7 +241,11 @@ AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `
    - a file key needs a static IP;
    - a file without one is refused at enrolment.
 
-   Left open: `aws_signing_helper`'s PKCS#11 support for a YubiKey isn't checked.
+   *YubiKey check, 2026-12-17 (source: rolesanywhere-credential-helper v1.8.7; nothing tested on hardware):*
+   - **Supported on paper.** PKCS#11 since v1.1.0 (2023-09-20): `--certificate 'pkcs11:...'`, `--private-key 'pkcs11:...'`, `--pkcs11-lib` (README l.320-345). The README covers YubiKey PIV slots 9a and 9c (l.538-551); its examples use OpenSC's module. Yubico's own `ykcs11` isn't mentioned. RSA and EC keys.
+   - **A long-running process can hold the PIN.** `serve` and `update` build the signer once and keep the PIN in memory for every later signature (serve.go:325, update.go:29). Slot 9c asks for the PIN on every signature, which `--reuse-pin` covers.
+   - **Open: how the broker passes the PIN.** The helper takes it only as `pin-value=` in the `pkcs11:` URI, or from a prompt on a terminal (pkcs11_signer.go l.560-590). A root service has no terminal. A URI on the command line is readable by every local user in `/proc/<pid>/cmdline`, unless `/proc` is mounted with `hidepid`. Reading it from a file (`pin-source`) is an open pull request (#205, issue #204). Options: the broker does the Roles Anywhere signing itself through PKCS#11; `/proc` with `hidepid=2`; or wait for #205.
+   - Touch policy is ignored by the helper; a YubiKey key needs touch policy "never".
 4. **Credentials for the user-level daemon.** *Decided 2026-12-14 and 2026-12-17.* No key kind is usable by the user's processes directly (a root-only file, a TPM key, a YubiKey whose PIN is held by one long-running process), so:
    - **A broker.** One credential broker per machine, run by the system as root, is the only thing that uses the machine key. It does the hourly exchange and serves **named operations only**, such as "decrypt the claude-sync store key for epoch N". It never hands out AWS credentials. This changes claude-impersonator's PLAN.md §5, which has a user-owned mode-600 key used by hooks through the credential helper (l.1236-1251); nothing there is built, so the change costs nothing.
    - **Keeping Claude sessions out.** Claude Code's sandbox, with its settings in a root-owned managed-settings drop-in that `claude-machine` installs (`/etc/claude-code/managed-settings.d/`), which user, project and session settings can't override:
@@ -302,3 +306,4 @@ Found 2026-12-17 while settling decision 4, from PLAN.md at commit dda0ece:
    - **Ruled out:** taking the raw conversation away from Opus, which costs draft quality and needs another validation round.
    - **Candidate:** an output check in `voice-runtime` that refuses a draft with long word-for-word overlap with an exemplar, over a length cap, or not shaped like ordinary prose. It won't catch a reworded leak.
 5. **Recovery key.** Record segments, pipeline-state backups and builds in S3 get a second copy of their data key, wrapped to the owner's offline recovery key ("Recovery without AWS"). Machines and the build machine never unwrap it; the shared wrap function writes it, and the unwrap function refuses it.
+6. **TPM version.** PLAN.md l.1683 says the credential helper signs with a TPM from version 1.4.0. The helper's source shows TPM support from v1.3.0 (2024-11-11, `tpm_signer.go`).
