@@ -12,7 +12,7 @@ The open decisions in [revocation.md](revocation.md). The shared doc "Machine ke
 - ~~**Build order and ownership**~~ Decided 2026-12-14: the machine layer is built now, to PLAN.md §5, without waiting for claude-impersonator.
 - **Machines without a fixed IP:** settled by the shared doc's key ranking (TPM; file with static IP; YubiKey). Still to check: `aws_signing_helper` with a YubiKey over PKCS#11.
 - ~~**Daemon credentials**~~ Decided 2026-12-14 and 2026-12-17: a per-machine broker run as root, serving named operations only, each to its own list of callers; Claude sessions are kept out by the sandbox, configured in managed settings. See item 2a and decision 4 in [revocation.md](revocation.md).
-- **Short-lived certificates:** adopt 7-day certificates with daily renewal through a Lambda, including machines left off and YubiKey key rotation. Blocks items 1, 2 and 10.
+- ~~**Short-lived certificates**~~ Decided 2026-12-17: key files 7 days, renewed daily with a new key; TPM and YubiKey 30 days, renewed with the same key; a machine off past expiry is re-enrolled by hand (`enrol --reenrol`, item 2).
 - **Recovery passphrase** as a second disk protector. Blocks item 6.
 - **WorkSpace disk scope:** whether the session-text folder is all of `~/.claude` there. Blocks item 6.
 - **Shared doc updates** (deny on older sessions, expected decrypts, seventh key). Blocks item 12.
@@ -38,6 +38,7 @@ Tests, with a fake `aws`:
 - `claude-machine enrol <request>` (admin) signs the certificate (CN = enrolment id) and creates the role named by the id, whose trust policy accepts only that CN and which grants nothing itself. It then runs the product enrol hooks named in the request.
 - `claude-machine finish <enrolment>` writes the broker's AWS profile (`credential_process` = `aws_signing_helper`), readable by root only.
 - `claude-machine status` shows whether credentials can be had.
+- `claude-machine enrol --reenrol <request>` (admin) issues a new certificate for an existing enrolment id, for a machine left off past its certificate's expiry. It keeps the role, its policies and the product entries, and runs no product enrol hooks. Certificate lifetimes: 7 days for a key file, 30 days for a TPM or YubiKey key.
 
 Product hooks are an interface: a product adds fields to the request, and registers enrol and revoke steps.
 
