@@ -11,7 +11,7 @@ The open decisions in [revocation.md](revocation.md). The shared doc "Machine ke
 - ~~**Where `claude-machine` lives**~~ Decided 2026-12-14: its own repo from the start; name not chosen.
 - ~~**Build order and ownership**~~ Decided 2026-12-14: the machine layer is built now, to PLAN.md §5, without waiting for claude-impersonator.
 - **Machines without a fixed IP:** settled by the shared doc's key ranking (TPM; file with static IP; YubiKey). Still to check: `aws_signing_helper` with a YubiKey over PKCS#11.
-- **Daemon credentials:** likely a per-machine credential broker run by the system. Decide what it serves and how it refuses Claude sessions. Blocks items 2 and 3.
+- ~~**Daemon credentials**~~ Decided 2026-12-14 and 2026-12-17: a per-machine broker run as root, serving named operations only, each to its own list of callers; Claude sessions are kept out by the sandbox, configured in managed settings. See item 2a and decision 4 in [revocation.md](revocation.md).
 - **Short-lived certificates:** adopt 7-day certificates with daily renewal through a Lambda, including machines left off and YubiKey key rotation. Blocks items 1, 2 and 10.
 - **Recovery passphrase** as a second disk protector. Blocks item 6.
 - **WorkSpace disk scope:** whether the session-text folder is all of `~/.claude` there. Blocks item 6.
@@ -36,15 +36,31 @@ Tests, with a fake `aws`:
 ### 2. [machine] Enrolment
 - `claude-machine request` creates the machine key, in the shared doc's order: TPM (via `tpm2-tools`); else a root-only file, on a machine with a static IP only; else a YubiKey (PIV). It refuses a file key without a static IP. It also creates the enrolment id and a certificate request.
 - `claude-machine enrol <request>` (admin) signs the certificate (CN = enrolment id) and creates the role named by the id, whose trust policy accepts only that CN and which grants nothing itself. It then runs the product enrol hooks named in the request.
-- `claude-machine finish <enrolment>` writes the AWS profile (`credential_process` = `aws_signing_helper`).
+- `claude-machine finish <enrolment>` writes the broker's AWS profile (`credential_process` = `aws_signing_helper`), readable by root only.
 - `claude-machine status` shows whether credentials can be had.
 
 Product hooks are an interface: a product adds fields to the request, and registers enrol and revoke steps.
 
+### 2a. [machine] Credential broker
+The broker, as in decision 4 of [revocation.md](revocation.md):
+- **The service.** A root system service, the only user of the machine key. It does the hourly exchange and serves named operations over a Unix socket, never credentials.
+- **Callers.** Each operation has its own list of allowed callers. The broker checks the caller's systemd unit (`SO_PEERCRED`, then its cgroup) and its program (`/proc/<pid>/exe`: root-owned, at a fixed path, not writable by the user; for a script, the script path in its command line, refusing `-c`).
+- **Managed settings.** `claude-machine` installs a root-owned drop-in in `/etc/claude-code/managed-settings.d/` with:
+  - the sandbox on;
+  - `allowUnsandboxedCommands: false`;
+  - the socket and the machine key in `denyRead`.
+- **Install-time check.** Installing refuses if an operation is reachable by a caller not on its list.
+
+Tests:
+- a caller from an unlisted unit or program is refused;
+- an inline-code script caller is refused;
+- install refuses an operation open to the wrong caller;
+- a sandboxed session can't connect to the socket.
+
 ### 3. Store key in KMS
 - `claude-sync aws bootstrap` creates the `claude-sync-store` key, the `claude-sync` role policy (`kms:Decrypt` on that key) and `keys/store.json` (epoch 1).
 - claude-sync's enrol hook attaches the `claude-sync` policy to the new machine's role.
-- Each cycle unwraps the store key only when there is work to do, and passes it to `age` through `/dev/fd`. Nothing is written to disk. `recipients/` and `key.txt` go away.
+- Each cycle asks the broker to unwrap the store key (an operation only the claude-sync daemon's unit may call), only when there is work to do, and passes it to `age` through `/dev/fd`. Nothing is written to disk. `recipients/` and `key.txt` go away.
 
 Tests:
 - an unwrap failure aborts the cycle without changing anything;
@@ -120,7 +136,12 @@ Lists KMS calls per machine role from CloudTrail, with each machine's last unwra
 When claude-impersonator reaches §5:
 - it uses `claude-machine` and adds its own keys and role policy;
 - it registers its hooks: enrol fields, and revoke (removing the build machine's signing key from its workflow branch);
-- its PLAN is updated so the session-text directory is all of `~/.claude`.
+- its PLAN is updated so the session-text directory is all of `~/.claude`;
+- its PLAN takes the findings in [revocation.md](revocation.md), "Findings for claude-impersonator":
+  - its key moves to the broker;
+  - `voice publish`'s signing becomes a broker operation;
+  - a re-key run by hand goes through `systemctl`;
+  - the `voice-runtime` prompt-injection leak is still to solve.
 
 This is tracked here so the machine layer's interface is checked against it before it is frozen.
 

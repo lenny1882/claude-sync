@@ -68,7 +68,7 @@ The machine layer follows PLAN.md §5 exactly where §5 already decides somethin
    3. **A YubiKey (PIV)**, its PIN entered once per boot, for a laptop without a TPM. Such a machine doesn't boot unattended.
 
    A file on a machine without a static IP is not enrolled. Credentials are exchanged hourly, and each exchange signs with the key.
-4. **Machine key location.** The doc keeps a file key and its certificate on the plain system disk, readable by root only. A TPM key or a YubiKey key isn't a readable file at all. Either way, claude-sync's daemon runs as the user and can't use the key itself, so something has to stand in between (decision 4).
+4. **Machine key location.** The doc keeps a file key and its certificate on the plain system disk, readable by root only. A TPM key or a YubiKey key isn't a readable file at all. Either way, claude-sync's daemon runs as the user and can't use the key itself, so something has to stand in between: the broker (decision 4, decided).
 5. **Disk encryption already has two kinds on Linux.**
    - **Rented server:** `/home` is a LUKS partition unlocked through KMS.
    - **WorkSpace:** only the fscrypt session-text folder is unlocked that way; the rest of the disk is under AWS's volume encryption.
@@ -127,7 +127,7 @@ The machine layer creates two KMS keys, the CA key and the session-text key. cla
 
    It writes `<id>.enrolment.json`.
 4. **Finish.** On the new machine, `claude-machine finish <enrolment>`:
-   - writes the AWS profile (`credential_process` = `aws_signing_helper`);
+   - writes the broker's AWS profile (`credential_process` = `aws_signing_helper`), readable by root only, and installs the broker and the managed-settings drop-in;
    - creates the session-text data key and moves `~/.claude` and the login folders into an fscrypt directory under it;
    - installs the boot unit.
 
@@ -151,7 +151,7 @@ The machine layer creates two KMS keys, the CA key and the session-text key. cla
    - its `seq` is higher than the last one this machine applied.
 
    If any check fails, refuse and notify.
-3. **Unwrap.** Get credentials and `kms:Decrypt` `keys/store.json`. Hold the result in memory only.
+3. **Unwrap.** Ask the broker to unwrap `keys/store.json` (it calls `kms:Decrypt`; only the daemon's unit may ask). Hold the result in memory only.
 4. **Decrypt.** Decrypt and merge as today (`age -d -i /dev/fd/N`). Encrypt local changes to the store key's recipient.
 5. **Push.** Sign a new manifest and push.
 6. **Drop.** Drop the store key.
@@ -226,21 +226,59 @@ AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `
    - a file without one is refused at enrolment.
 
    Left open: `aws_signing_helper`'s PKCS#11 support for a YubiKey isn't checked.
-4. **Credentials for the user-level daemon.** No key kind is usable by the user's processes directly:
-   - a root-only file;
-   - a TPM key;
-   - a YubiKey, whose PIN is entered once per boot and must then be held by one long-running process.
+4. **Credentials for the user-level daemon.** *Decided 2026-12-14 and 2026-12-17.* No key kind is usable by the user's processes directly (a root-only file, a TPM key, a YubiKey whose PIN is held by one long-running process), so:
+   - **A broker.** One credential broker per machine, run by the system as root, is the only thing that uses the machine key. It does the hourly exchange and serves **named operations only**, such as "decrypt the claude-sync store key for epoch N". It never hands out AWS credentials. This changes claude-impersonator's PLAN.md §5, which has a user-owned mode-600 key used by hooks through the credential helper (l.1236-1251); nothing there is built, so the change costs nothing.
+   - **Keeping Claude sessions out.** Claude Code's sandbox, with its settings in a root-owned managed-settings drop-in that `claude-machine` installs (`/etc/claude-code/managed-settings.d/`), which user, project and session settings can't override:
+     - the sandbox on;
+     - `allowUnsandboxedCommands: false`;
+     - the broker's socket and the machine key in `denyRead`. That matters where `allowAllUnixSockets` is on (the WorkSpace). Elsewhere, sandboxed commands can't create Unix sockets at all: a seccomp filter on x64 and arm64 (`@anthropic-ai/sandbox-runtime` 0.0.83 README).
 
-   The likely shape is one credential broker per machine, run by the system. It does the hourly exchange and serves credentials, or narrower operations, to the user's tools: claude-sync's daemon, and later claude-impersonator's hooks and timers. Still to decide:
-   - whether it serves whole credentials, or only named operations, such as "decrypt the claude-sync store key";
-   - how it refuses Claude sessions running as the same user (for example a socket the sandbox denies).
+     aws-workspace already does the same (REQUIREMENTS.md C19.4, and its managed-settings drop-in around l.473).
+   - **Allowed callers per operation.** Each operation has a list of allowed callers, taken from what each product already lets sessions see. The broker checks the caller through the kernel:
+     - the process id from the socket (`SO_PEERCRED`), then that process's systemd unit (its cgroup). A sandboxed session can't move itself into another cgroup, because outside its write paths everything is a read-only mount.
+     - a path check: the program at `/proc/<pid>/exe` must be root-owned, at a fixed path, and not writable by the user. For a script, `exe` is the interpreter (claude-sync is bash; claude-impersonator's packages are Python), so the broker also checks the script's path in the command line and refuses inline code (`-c`). That is weaker, since the caller shapes its command line.
+   - **Install-time check.** `claude-machine` refuses to install if any operation is reachable by a caller not on its list.
+   - **Three kinds of operation:** those that return a secret, those that vouch for something (signing), and harmless ones.
+
+     | Operation | Kind | Allowed callers |
+     |---|---|---|
+     | Decrypt the claude-sync store key | secret | claude-sync daemon's unit |
+     | Unwrap the session-text key; monthly re-key | secret | the boot unit. A re-key run by hand starts it through `systemctl`. |
+     | Renew the certificate | harmless | the renewal timer |
+     | Encrypt and push records | harmless | the `SessionEnd` hook, the push timer, `builds-sync push` |
+     | Unwrap pipeline state | secret | named pipeline commands, on the build machine only |
+     | Sign an upload (build machine's key) | vouches | `voice publish`, on the build machine only |
+     | Read a build through the service | secret | `voice-runtime` only |
+
+   - **Rejected:**
+     - whole credentials from the broker: anything holding them can use the whole role for an hour, from anywhere on a machine without an IP lock;
+     - claude-impersonator's current plan, with no broker: a session past the sandbox could copy the key;
+     - a broker serving no process that runs as the user: it needs a root sync loop and a spool for hooks; judged over-built;
+     - Claude Code under its own user account: over-built;
+     - an AppArmor profile or Landlock on Claude Code: over-built;
+     - a YubiKey touch per operation: a new dependency;
+     - sessions in a container or VM: over-built.
 5. **Short-lived certificates in this design.** Adopt the doc's 7-day certificates, daily renewal and renewal Lambda, with `claude-machine enrol` issuing only the first certificate. That also means deciding:
    - what happens to a machine left off for longer than a certificate lasts;
    - how a YubiKey gets the new private key that daily renewal calls for: generating one on the device needs its PIV management key on the machine. The alternatives are keeping the YubiKey's key and renewing only the certificate, or a longer interval for YubiKey machines. claude-impersonator's PLAN.md now takes the first: a TPM or hardware key is renewed with the same key and its certificate lasts longer, with the lifetime still open (§5, §8.6).
+
+   *In discussion 2026-12-17:*
+   - **Key files are settled by PLAN.md §5** (l.1266-1278): 7 days, renewed daily with a new key. A machine left off past its certificate's expiry is re-enrolled by hand.
+   - **Open: how long a TPM or YubiKey certificate lasts.** Options: 30 days, or 1 year (recommended). For those keys the lifetime limits no copies and doesn't affect revocation. It only sets how long a machine can be off before re-enrolling, and how long a revoked serial stays on the revocation list.
 6. **Recovery passphrase.** Add the doc's YubiKey-protected recovery passphrase as a second protector on the fscrypt folder or LUKS volume. claude-impersonator's PLAN.md §8.6 rejects it for session text, because a passphrase protector leaves something on disk that survives revocation. How a laptop that boots offline starts Claude Code is open there too.
 7. **Disk scope on the WorkSpace.** The doc's WorkSpace has only the session-text folder under fscrypt, but fscrypt can't give `~/.claude` and its subfolders two keys. Should the session-text folder become all of `~/.claude` there too, as this note assumes?
 8. **Shared doc updates.** The seventh key is now in the doc's "KMS keys" section (2026-12-14). The deny on older sessions is already in claude-impersonator's PLAN.md §5 ("Revoking a machine"), but not in the doc. claude-impersonator's §8.6 lists the alert proposal and the session-text scope as open. Still to add to the doc:
    - the deny on sessions issued before a revocation;
-   - the expected claude-sync decrypts in the alert rule;
-   - the seventh key.
+   - the expected claude-sync decrypts in the alert rule.
+
+## Findings for claude-impersonator
+Found 2026-12-17 while settling decision 4, from PLAN.md at commit dda0ece:
+1. **Key ownership.** §5 changes from a user-owned key used through the credential helper to the broker (decision 4).
+2. **Signing.** `voice publish` signs uploads with the build machine's TPM key (l.1342-1346). That becomes a broker operation limited to `voice publish` on the build machine. It vouches for a build without returning a secret, so a session that can trigger it could get a tampered build signed. Today only `voice publish`'s own checks stand in the way (l.1191).
+3. **Re-key by hand** ("asks first", l.1454) starts the boot unit's re-key through `systemctl`. It doesn't call the broker.
+4. **Prompt injection in `voice-runtime`.**
+   - **The issue:** one Opus call gets the raw conversation being replied to as well as the guide and exemplars (l.450-451, 465, 1362-1372). The draft returns into the session's transcript, which claude-sync syncs. An injection in that conversation could get exemplars copied into a draft.
+   - **Whose it is:** this is corpus data leaking after a legitimate read, not a credential leak, so it's claude-impersonator's to solve, not the broker's (decided 2026-12-17).
+   - **Ruled out:** taking the raw conversation away from Opus, which costs draft quality and needs another validation round.
+   - **Candidate:** an output check in `voice-runtime` that refuses a draft with long word-for-word overlap with an exemplar, over a length cap, or not shaped like ordinary prose. It won't catch a reworded leak.
 
