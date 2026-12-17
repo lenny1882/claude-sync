@@ -13,7 +13,7 @@ The open decisions in [revocation.md](revocation.md). The shared doc "Machine ke
 - **Machines without a fixed IP:** settled by the shared doc's key ranking (TPM; file with static IP; YubiKey). Still to check: `aws_signing_helper` with a YubiKey over PKCS#11.
 - ~~**Daemon credentials**~~ Decided 2026-12-14 and 2026-12-17: a per-machine broker run as root, serving named operations only, each to its own list of callers; Claude sessions are kept out by the sandbox, configured in managed settings. See item 2a and decision 4 in [revocation.md](revocation.md).
 - ~~**Short-lived certificates**~~ Decided 2026-12-17: key files 7 days, renewed daily with a new key; TPM and YubiKey 30 days, renewed with the same key; a machine off past expiry is re-enrolled by hand (`enrol --reenrol`, item 2).
-- **Recovery passphrase** as a second disk protector. Blocks item 6.
+- ~~**Recovery passphrase**~~ Decided 2026-12-17: none; `~/.claude` unlocks only through KMS, and an offline boot waits for it. Losing AWS is item 3a.
 - **WorkSpace disk scope:** whether the session-text folder is all of `~/.claude` there. Blocks item 6.
 - **Shared doc updates** (deny on older sessions, expected decrypts, seventh key). Blocks item 12.
 
