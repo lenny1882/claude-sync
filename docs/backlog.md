@@ -2,7 +2,7 @@
 
 In build order. Design: [revocation.md](revocation.md).
 
-Everything uses AWS KMS from the start. The machine layer (`claude-identity`: identity, CA, session-text key, unlock at boot, machine revocation) is built in its own repo (name not chosen), to claude-impersonator's PLAN.md §5, before the claude-sync items, so claude-impersonator can adopt it rather than build its own. Items tagged **[machine]** belong to that repo; they are tracked here until it exists, and must not depend on claude-sync. The current age-key mode is kept only until stores are migrated (item 9), then removed.
+Everything uses AWS KMS from the start. The machine layer (`claude-identity`: identity, CA, session-text key, unlock at boot, machine revocation) is built in its own repo, `claude-identity`, to claude-impersonator's PLAN.md §5, before the claude-sync items, so claude-impersonator can adopt it rather than build its own. Items tagged **[machine]** belong to that repo; they are tracked here until it exists, and must not depend on claude-sync. The current age-key mode is kept only until stores are migrated (item 9), then removed.
 
 **Until item 10 ships, revocation does not work.** The manual process the README describes leaves the revoked key trusted on every machine. A machine that can still push can then put its key back in `recipients/`, and everyone encrypts to it again. Anyone who can push can also forge blobs, including `settings.json` permissions and plugin marketplaces.
 
