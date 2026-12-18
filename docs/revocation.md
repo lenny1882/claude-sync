@@ -232,7 +232,7 @@ Linux machines enrolled before macOS arrives are unaffected.
 AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `ssh-keygen` from OpenSSH 8.1 or later. The tests use fake `aws`, `aws_signing_helper`, `fscrypt` and `tpm2` commands on `PATH`. The existing root-only loop-mounted ext4 run also covers a real `fscrypt` unlock with a raw key.
 
 ## Open decisions
-*Where this stands (2026-12-17):* 1 to 7 are decided or settled; the YubiKey kind under 3 is deferred. 8 is next. Also decided along the way: the offline recovery key ("Recovery without AWS") and re-enrolment (`enrol --reenrol`).
+*Where this stands (2026-12-17):* 1 to 7 are decided or settled; the YubiKey kind under 3 is deferred. Of 8, only the alert rule is left. Also decided along the way: the offline recovery key ("Recovery without AWS") and re-enrolment (`enrol --reenrol`).
 
 1. **Where `claude-machine` lives.** *Decided 2026-12-14:* its own repo from the start, which claude-sync and later claude-impersonator depend on. Not built inside claude-sync. The repo's name isn't chosen.
 2. **Build order and ownership.** *Decided 2026-12-14:* the machine layer is built now, to PLAN.md §5, before claude-sync's revoke work and without waiting for claude-impersonator. The shared doc's owner lines and KMS keys table say so.
@@ -291,9 +291,7 @@ AWS CLI v2, `aws_signing_helper`, `fscrypt`, `tpm2-tools` on TPM machines, and `
    - **A machine off past its certificate's expiry is re-enrolled by hand:** `claude-machine request` on the machine, `claude-machine enrol <request> --reenrol` on a trusted machine or in CloudShell under the admin login with MFA, then `claude-machine finish`. Re-enrolling issues a new certificate for the existing enrolment id; the role, its policies and the product entries (claude-sync's deploy and signing keys) are kept, not recreated.
 6. **Recovery passphrase.** *Decided 2026-12-17: none.* `~/.claude` unlocks only through KMS, so a revoked machine's session text stays unreadable. A passphrase protector would stay on the disk and work without AWS, so revocation would no longer close it. claude-impersonator's PLAN.md §8.6 rejects it for session text for the same reason. Consequence: a machine that boots without network access can't unlock `~/.claude`, and Claude Code waits until KMS can be reached. Losing AWS altogether is covered by the offline recovery key ("Recovery without AWS"), not by a disk passphrase.
 7. **Disk scope on the WorkSpace.** *Settled 2026-12-18:* all of `~/.claude`, plus every `~/.claude-<name>` login folder, on every machine, the WorkSpace included, as the compatibility contract already says ("Session-text scope"). A folder inside an fscrypt directory always takes its parent's key, so the four session-text paths in claude-impersonator's §5 (l.1433-1435) sit inside it; its §8.6 records this as settled with claude-sync (l.1887-1889). The shared doc's WorkSpace line now says the same.
-8. **Shared doc updates.** The seventh key is now in the doc's "KMS keys" section (2026-12-14). The deny on older sessions is already in claude-impersonator's PLAN.md §5 ("Revoking a machine"), but not in the doc. claude-impersonator's §8.6 lists the alert proposal and the session-text scope as open. Still to add to the doc:
-   - the deny on sessions issued before a revocation;
-   - the expected claude-sync decrypts in the alert rule.
+8. **Shared doc updates.** The seventh key is in the doc's "KMS keys" section (2026-12-14). The deny on sessions issued before a revocation is in the doc under "Revoking by hand" (2026-12-18), as in claude-impersonator's PLAN.md §5 ("Revoking a machine"). Still to decide: whether the doc's alert rule treats claude-sync's per-cycle decrypts as expected, alerting on IP and encryption context rather than timing.
 
 ## Findings for claude-impersonator
 Found 2026-12-17 while settling decision 4, from PLAN.md at commit dda0ece:
