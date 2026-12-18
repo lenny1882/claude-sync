@@ -15,7 +15,7 @@ The open decisions in [revocation.md](revocation.md). The shared doc "Machine ke
 - ~~**Short-lived certificates**~~ Decided 2026-12-17: key files 7 days, renewed daily with a new key; TPM and YubiKey 30 days, renewed with the same key; a machine off past expiry is re-enrolled by hand (`enrol --reenrol`, item 2).
 - ~~**Recovery passphrase**~~ Decided 2026-12-17: none; `~/.claude` unlocks only through KMS, and an offline boot waits for it. Losing AWS is item 3a.
 - ~~**WorkSpace disk scope**~~ Settled 2026-12-18: all of `~/.claude` on every machine, the WorkSpace included.
-- **Shared doc updates:** the seventh key and the deny on older sessions are in the doc (2026-12-18); the expected claude-sync decrypts in the alert rule are still to decide. Blocks item 12.
+- ~~**Shared doc updates**~~ Done 2026-12-18: the seventh key, the deny on older sessions, and alerts on the claude-sync key that fire on IP and encryption context, not timing.
 
 The design targets Linux. macOS is item 14.
 
