@@ -10,7 +10,7 @@ Everything uses AWS KMS from the start. The machine layer (`claude-machine`: ide
 The open decisions in [revocation.md](revocation.md). The shared doc "Machine keys: KMS as a TPM replacement", reviewed there, raised most of them.
 - ~~**Where `claude-machine` lives**~~ Decided 2026-12-14: its own repo from the start; name not chosen.
 - ~~**Build order and ownership**~~ Decided 2026-12-14: the machine layer is built now, to PLAN.md §5, without waiting for claude-impersonator.
-- **Machines without a fixed IP:** settled by the shared doc's key ranking (TPM; file with static IP; YubiKey). Checked 2026-12-17: the helper supports a YubiKey over PKCS#11 on paper (untested); open: how the broker passes the PIN without exposing it (design, decision 3).
+- **Machines without a fixed IP:** settled by the shared doc's key ranking: TPM, or a file on a static-IP machine. The YubiKey kind is deferred (2026-12-18; no YubiKey yet), item 15.
 - ~~**Daemon credentials**~~ Decided 2026-12-14 and 2026-12-17: a per-machine broker run as root, serving named operations only, each to its own list of callers; Claude sessions are kept out by the sandbox, configured in managed settings. See item 2a and decision 4 in [revocation.md](revocation.md).
 - ~~**Short-lived certificates**~~ Decided 2026-12-17: key files 7 days, renewed daily with a new key; TPM and YubiKey 30 days, renewed with the same key; a machine off past expiry is re-enrolled by hand (`enrol --reenrol`, item 2).
 - ~~**Recovery passphrase**~~ Decided 2026-12-17: none; `~/.claude` unlocks only through KMS, and an offline boot waits for it. Losing AWS is item 3a.
@@ -34,7 +34,7 @@ Tests, with a fake `aws`:
 - `--print` matches what a real run calls.
 
 ### 2. [machine] Enrolment
-- `claude-machine request` creates the machine key, in the shared doc's order: TPM (via `tpm2-tools`); else a root-only file, on a machine with a static IP only; else a YubiKey (PIV). It refuses a file key without a static IP. It also creates the enrolment id and a certificate request.
+- `claude-machine request` creates the machine key, in the shared doc's order: TPM (via `tpm2-tools`); else a root-only file, on a machine with a static IP only. It refuses a file key without a static IP, so a machine with neither isn't enrolled. (A YubiKey is item 15, deferred.) It also creates the enrolment id and a certificate request.
 - `claude-machine enrol <request>` (admin) signs the certificate (CN = enrolment id) and creates the role named by the id, whose trust policy accepts only that CN and which grants nothing itself. It then runs the product enrol hooks named in the request.
 - `claude-machine finish <enrolment>` writes the broker's AWS profile (`credential_process` = `aws_signing_helper`), readable by root only.
 - `claude-machine status` shows whether credentials can be had.
@@ -167,3 +167,6 @@ Design: "macOS (later)" in [revocation.md](revocation.md). Nothing built before 
 - macOS CI.
 
 No TPM binding on a Mac.
+
+### 15. [machine] YubiKey machine key (deferred)
+Deferred 2026-12-18: there is no YubiKey yet. Adds the shared doc's third key kind, for a laptop with no TPM and no static IP: a PIV key with touch policy "never", PIN entered once per boot and held by the broker. The Roles Anywhere signing helper supports it over PKCS#11 on paper (design, decision 3). Open first: how the broker passes the PIN without exposing it on a command line.
